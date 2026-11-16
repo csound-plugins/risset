@@ -37,7 +37,6 @@ from dataclasses import asdict as _asdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
-from xml.sax.saxutils import escape as _xml_escape, quoteattr as _xml_quoteattr
 
 if TYPE_CHECKING:
     from typing import Any, Callable
@@ -3100,6 +3099,7 @@ class MainIndex:
           ...
         </opcodes>
         """
+        from xml.sax.saxutils import escape as _xml_escape, quoteattr as _xml_quoteattr
         lines = []
         indentwidth = 2
 
@@ -3815,6 +3815,29 @@ def cmd_dev_completions(args) -> str:
     return ''
 
 
+def cmd_dev_opcodemap(idx: MainIndex, args) -> str:
+    """
+    Output a json map of all plugins, their latest version and their opcodes
+
+    The output has the structure::
+
+        {"plugins": {"<pluginname>": {"version": "<version>", "opcodes": [...]}}}
+    """
+    plugins = {
+        plugin.name: {
+            'version': plugin.version,
+            'opcodes': plugin.opcodes,
+        }
+        for plugin in idx.plugins.values()
+    }
+    jsonstr = json.dumps({'plugins': plugins}, indent=2)
+    if args.outfile:
+        Path(args.outfile).write_text(jsonstr, encoding="utf-8")
+    else:
+        print(jsonstr)
+    return ''
+
+
 def cmd_dev_opcodesxml(idx: MainIndex, args) -> str:
     outstr = idx.generate_opcodes_xml()
     outfile = args.outfile or RISSET_OPCODESXML
@@ -4292,9 +4315,15 @@ def main():
     validate_cmd.set_defaults(func=cmd_validate)
 
     # dev: risset dev opcodesxml
+    #      risset dev opcodemap
     #      risset dev codesign
     dev_cmd = subparsers.add_parser("dev", help="Commands for developer use")
     dev_subparsers = dev_cmd.add_subparsers(dest='dev_command')
+
+    dev_opcodemap_cmd = dev_subparsers.add_parser(
+        "opcodemap", help="Output a json map of all plugins, their latest version and their opcodes")
+    dev_opcodemap_cmd.add_argument("--outfile", default=None, help="Save output to this path")
+    dev_opcodemap_cmd.set_defaults(func=cmd_dev_opcodemap)
 
     dev_opcodesxml_cmd = dev_subparsers.add_parser(
         "opcodesxml",

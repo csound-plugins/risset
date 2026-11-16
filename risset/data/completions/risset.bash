@@ -41,6 +41,7 @@ _risset() {
     local download_opts="--path --platform"
     local dev_opts=""
     local opcodesxml_opts="--outfile"
+    local opcodemap_opts="--outfile"
     local completions_opts="--fish --bash --zsh --install"
     local csound_install_opts="--force"
     local help_opts="-h --help"
@@ -88,7 +89,7 @@ _risset() {
     if [ "$cmd" = dev ]; then
         for (( i = cmd_index + 1; i < COMP_CWORD; i++ )); do
             case "${COMP_WORDS[i]}" in
-                opcodesxml|codesign|completions)
+                opcodesxml|opcodemap|codesign|completions)
                     subcmd="${COMP_WORDS[i]}"
                     break
                     ;;
@@ -121,12 +122,13 @@ _risset() {
                 if [[ "$cur" == -* ]]; then
                     COMPREPLY=( $(compgen -W "$global_opts $help_opts" -- "$cur") )
                 else
-                    COMPREPLY=( $(compgen -W "opcodesxml codesign completions" -- "$cur") )
+                    COMPREPLY=( $(compgen -W "opcodesxml opcodemap codesign completions" -- "$cur") )
                 fi
                 return
             fi
             case "$subcmd" in
                 opcodesxml) opts="$opts $opcodesxml_opts" ;;
+                opcodemap) opts="$opts $opcodemap_opts" ;;
                 codesign)   opts="$opts $help_opts" ;;
                 completions) opts="$opts $completions_opts" ;;
             esac

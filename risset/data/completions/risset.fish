@@ -113,10 +113,12 @@ complete -c risset -n "__fish_seen_subcommand_from validate" -F
 
 # --- dev ---------------------------------------------------------------------
 
-complete -f -c risset -n "__fish_seen_subcommand_from dev; and not __fish_seen_subcommand_from opcodesxml codesign completions" -a opcodesxml -d 'Generate xml output similar to opcodes.xml'
-complete -f -c risset -n "__fish_seen_subcommand_from dev; and not __fish_seen_subcommand_from opcodesxml codesign completions" -a codesign -d 'Code sign all installed plugins (macos only)'
-complete -f -c risset -n "__fish_seen_subcommand_from dev; and not __fish_seen_subcommand_from opcodesxml codesign completions" -a completions -d 'Output or install the shell completions'
+complete -f -c risset -n "__fish_seen_subcommand_from dev; and not __fish_seen_subcommand_from opcodesxml opcodemap codesign completions" -a opcodesxml -d 'Generate xml output similar to opcodes.xml'
+complete -f -c risset -n "__fish_seen_subcommand_from dev; and not __fish_seen_subcommand_from opcodesxml opcodemap codesign completions" -a opcodemap -d 'Output a json map of plugins, versions and opcodes'
+complete -f -c risset -n "__fish_seen_subcommand_from dev; and not __fish_seen_subcommand_from opcodesxml opcodemap codesign completions" -a codesign -d 'Code sign all installed plugins (macos only)'
+complete -f -c risset -n "__fish_seen_subcommand_from dev; and not __fish_seen_subcommand_from opcodesxml opcodemap codesign completions" -a completions -d 'Output or install the shell completions'
 complete -f -c risset -n "__fish_seen_subcommand_from opcodesxml" -l outfile -d "Set the output file (use 'stdout' to print to stdout)" -r
+complete -f -c risset -n "__fish_seen_subcommand_from opcodemap" -l outfile -d 'Save output to this path' -r
 complete -f -c risset -n "__fish_seen_subcommand_from completions" -l fish -d 'Use the fish shell'
 complete -f -c risset -n "__fish_seen_subcommand_from completions" -l bash -d 'Use the bash shell'
 complete -f -c risset -n "__fish_seen_subcommand_from completions" -l zsh -d 'Use the zsh shell'

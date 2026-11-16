@@ -28,6 +28,7 @@ _risset_dev() {
     local -a commands
     commands=(
         'opcodesxml:Generate xml output similar to opcodes.xml'
+        'opcodemap:Output a json map of plugins, versions and opcodes'
         'codesign:Code sign all installed plugins (macos only)'
         'completions:Output or install the shell completions'
     )
@@ -42,6 +43,13 @@ _risset_dev() {
             words=($words[2,-1])
             (( CURRENT-- ))
             _arguments '--outfile=[Set the output file (use "stdout" to print to stdout)]:file:_files'
+            ;;
+        opcodemap)
+            # Drop the "dev" word so that _arguments treats "opcodemap"
+            # as the command name and completes its options.
+            words=($words[2,-1])
+            (( CURRENT-- ))
+            _arguments '--outfile=[Save output to this path]:file:_files'
             ;;
         codesign)
             ;;

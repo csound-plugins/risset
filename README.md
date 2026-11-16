@@ -355,6 +355,9 @@ Developer utilities are grouped under `risset dev`:
 
 * `risset dev opcodesxml [--outfile FILE]`: Generate `opcodes.xml`; use
   `--outfile stdout` to print it to stdout.
+* `risset dev opcodemap [--outfile FILE]`: Print a JSON map of every plugin
+  together with its latest version and its list of opcodes, or save it to
+  `FILE`.
 * `risset dev codesign`: Code-sign installed plugin binaries (macOS only).
 * `risset dev completions [--fish | --bash | --zsh] [--install]`: Print shell
   completions, or install them with `--install`. The shell is detected when
