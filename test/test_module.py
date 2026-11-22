@@ -8,11 +8,12 @@ This checks that, within a single interpreter session, we can
 2. detect that a plugin is not installed
 3. install that plugin
 4. detect that the plugin is now installed, without restarting the interpreter
-5. render a csd using an opcode provided by the plugin (via libcsound)
+5. render a csd using an opcode provided by the plugin (via the Csound API)
 
 Requires csound 7 to be installed (see ``python -m risset csound install``).
 """
 
+import ctypes
 import re
 import sys
 import tempfile
@@ -22,16 +23,49 @@ import risset
 
 risset._session.debug = True
 
+
+def _load_csound() -> ctypes.CDLL:
+    """
+    Locate Csound with getcsound and load its shared library with ctypes.
+
+    This keeps the test independent from the libcsound Python package.
+    """
+    from getcsound import find_csound
+
+    installation = find_csound()
+    if installation is None:
+        raise RuntimeError("Csound was not found. Run 'risset csound install' first")
+    installation.update_environ()
+
+    lib = ctypes.CDLL(str(installation.libpath))
+    lib.csoundCreate.restype = ctypes.c_void_p
+    lib.csoundCreate.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+    lib.csoundCompileCSD.restype = ctypes.c_int
+    lib.csoundCompileCSD.argtypes = [ctypes.c_void_p, ctypes.c_char_p,
+                                     ctypes.c_int, ctypes.c_int]
+    lib.csoundStart.restype = ctypes.c_int
+    lib.csoundStart.argtypes = [ctypes.c_void_p]
+    lib.csoundPerformKsmps.restype = ctypes.c_int
+    lib.csoundPerformKsmps.argtypes = [ctypes.c_void_p]
+    lib.csoundDestroy.restype = None
+    lib.csoundDestroy.argtypes = [ctypes.c_void_p]
+    return lib
+
+
 def render_lfnoise() -> int:
     """
-    Render test/lfnoise.csd through libcsound.
+    Render test/lfnoise.csd through the Csound C API.
 
     ``lfnoise`` is an opcode provided by the ``else`` plugin, so a successful
     rendering from within this same process proves that csound can actually
     use the plugin installed above. The realtime output option of the example
     is replaced by a file output so that no audio device is needed.
     """
-    import libcsound
+    try:
+        lib = _load_csound()
+    except (OSError, RuntimeError) as e:
+        print(f"ERROR: could not load Csound: {e}", file=sys.stderr)
+        return 1
 
     csdpath = Path(__file__).parent / "lfnoise.csd"
     csd = csdpath.read_text()
@@ -42,17 +76,23 @@ def render_lfnoise() -> int:
                      f"<CsOptions>\n-o{outpath.as_posix()}\n-d\n-m0\n</CsOptions>",
                      csd, flags=re.DOTALL)
 
-        cs = libcsound.Csound()
+        cs = lib.csoundCreate(None, None)
+        if not cs:
+            print("ERROR: could not create a Csound instance", file=sys.stderr)
+            return 1
         try:
-            err = cs.compileCsdText(csd)
+            err = lib.csoundCompileCSD(cs, csd.encode("utf-8"), 1, 1)
             if err != 0:
                 print(f"ERROR: could not compile lfnoise.csd (error code {err})",
                       file=sys.stderr)
                 return 1
-            while not cs.performKsmps():
+            if lib.csoundStart(cs) != 0:
+                print("ERROR: could not start Csound", file=sys.stderr)
+                return 1
+            while not lib.csoundPerformKsmps(cs):
                 pass
         finally:
-            cs.destroy()
+            lib.csoundDestroy(cs)
 
         if not outpath.exists() or outpath.stat().st_size == 0:
             print("ERROR: rendering lfnoise.csd produced no output", file=sys.stderr)
@@ -88,21 +128,20 @@ def main() -> int:
         binary = plugin.find_binary()
         expected_binary = binary.binary_filename() if binary else '<no matching binary>'
         installed_path = idx.plugin_installed_path(plugin)
-        print(f"ERROR: plugin 'else' was installed but Csound does not report its "
-              f"probe opcode {plugin.opcodes[0]!r}; expected binary {expected_binary!r}, "
-              f"installed path {str(installed_path) if installed_path else '<not found>'!r}, "
-              f"plugins directory {str(idx.user_plugins_path)!r}. See preceding debug "
-              f"output for Csound's detected opcode count and plugin search paths.",
+        print(f"ERROR: plugin 'else' was installed but its binary was not found; "
+              f"expected binary {expected_binary!r}, installed path "
+              f"{str(installed_path) if installed_path else '<not found>'!r}, "
+              f"plugins directory {str(idx.user_plugins_path)!r}.",
               file=sys.stderr)
         return 1
-    print("OK: plugin 'else' is recognized in the same process")
+    print("OK: plugin 'else' is installed in the same process")
 
     # 3.5 - 'lfnoise' must be provided by 'else' for the render test to be meaningful
     if 'lfnoise' not in plugin.opcodes:
         print("ERROR: plugin 'else' does not provide the 'lfnoise' opcode", file=sys.stderr)
         return 1
 
-    # 3.6 - render a csd which uses 'lfnoise' through libcsound
+    # 3.6 - render a csd which uses 'lfnoise' through the Csound API
     if render_lfnoise() != 0:
         return 1
 

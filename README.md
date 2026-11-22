@@ -183,7 +183,7 @@ risset [global-options] <command> [command-options] [arguments]
 
 Risset also reads these environment variables:
 
-* `LIBCSOUNDPATH`: Path to the libcsound library used to query opcodes.
+* `LIBCSOUNDPATH`: Path to the Csound shared library.
 * `CS_USER_PLUGINDIR`: Override the user plugin directory.
 * `OPCODE7DIR64`: Path to Csound's system opcodes.
 
@@ -342,7 +342,7 @@ risset validate <infile>
 
 ### `csound install`
 
-Install Csound using libcsound's installer. On Windows, run from an
+Install Csound using getcsound's installer. On Windows, run from an
 Administrator session. Use `--force` to reinstall an existing Csound installation.
 
 ```text

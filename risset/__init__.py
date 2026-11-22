@@ -32,7 +32,6 @@ import subprocess
 import tempfile
 import textwrap
 import urllib.parse
-from contextlib import contextmanager
 from dataclasses import asdict as _asdict
 from dataclasses import dataclass
 from pathlib import Path
@@ -213,66 +212,39 @@ def _platform_architecture() -> str:
     raise RuntimeError(f"** Architecture not supported (machine='{machine}', {bits=}, {linkage=})")
 
 
-@contextmanager
-def _env_context(**kwargs: str | None):
-    """
-    Context manager to temporarily modify environment variables
-
-    Every variable given is restored to its previous value on exit. Variables
-    which were not set before are removed again. Passing None as a value unsets
-    the variable for the duration of the context.
-
-    Example::
-
-        with _env_context(LIBCSOUND_INSTALL='false'):
-            import libcsound
-    """
-    oldvalues = {key: os.environ.get(key) for key in kwargs}
-    try:
-        for key, value in kwargs.items():
-            if value is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = value
-        yield
-    finally:
-        for key, oldvalue in oldvalues.items():
-            if oldvalue is None:
-                os.environ.pop(key, None)
-            else:
-                os.environ[key] = oldvalue
-
-
-def _csoundlib_version(libcsoundpath='') -> tuple[int, int]:
+def _csoundlib_version() -> tuple[int, int]:
     """
     Returns a tuple (major, minor) using the csound api
 
-    Args:
-        libcsoundpath: the path to libcsoun64 if using an ad-hoc installation
+    The Csound installation is located with :mod:`getcsound` (which honors
+    ``LIBCSOUNDPATH``) and its shared library is queried through ``ctypes``, so
+    no Python binding to Csound is needed.
 
     Returns:
         the version as (major: int, minor: int) tuple.
 
     Raises:
-        ImportError: if libcsound could not be imported (probably because
-            csound/libcsound could not be found)
+        OSError: if the Csound shared library could not be loaded
     """
-    versionid = 0
-    if libcsoundpath:
-        if not os.path.exists(libcsoundpath):
-            raise OSError(f"Given path '{libcsoundpath}' does not exist")
+    from getcsound import find_csound
 
+    installation = find_csound()
+    if installation is None:
+        raise ImportError("Csound was not found")
+
+    # Expose the installation to the rest of the process through
+    # LIBCSOUNDPATH/OPCODE7DIR64. On Windows this also adds Csound's bin
+    # directory to PATH, which is needed to load its dependencies.
+    installation.update_environ()
+
+    try:
         import ctypes
-        try:
-            dll = ctypes.CDLL(libcsoundpath)
-            dll.csoundGetVersion.restype = ctypes.c_int32
-            versionid = dll.csoundGetVersion()
-        except OSError as e:
-            raise OSError(f"Could not load libcsound from '{libcsoundpath}': {e}")
-    else:
-        with _env_context(LIBCSOUND_INSTALL='false'):
-            import libcsound
-            versionid = libcsound.VERSION
+        dll = ctypes.CDLL(str(installation.libpath))
+        dll.csoundGetVersion.restype = ctypes.c_int32
+        versionid = dll.csoundGetVersion()
+    except OSError as e:
+        raise OSError(f"Could not load the Csound library from "
+                      f"'{installation.libpath}': {e}") from e
     major = versionid // 1000
     minor = (versionid - major*1000) // 10
     if major < 7:
@@ -327,7 +299,7 @@ class _Session:
         """True if color output is disabled"""
 
         self.csound_error: str = ''
-        """Error message if csound/libcsound could not be found"""
+        """Error message if csound could not be found"""
 
         self._csound_version_tuple: tuple[int, int] | None = None
 
@@ -360,7 +332,7 @@ class _Session:
 
     def csound_found(self) -> bool:
         """
-        True if csound/libcsound was found
+        True if csound was found
         """
         _ = self.csound_version_tuple  # force calculation
         return not bool(self.csound_error)
@@ -372,7 +344,7 @@ class _Session:
             return major, minor, ''
         except (OSError, ImportError) as e:
             # assume major version 7
-            return 7, 0, f"csound (libcsound) not found: {e}"
+            return 7, 0, f"csound not found: {e}"
 
     @property
     def csound_version(self) -> int:
@@ -1224,59 +1196,6 @@ def _zip_extract_file(zipfile: Path, extractpath: str) -> Path:
     Raises KeyError if `extractpath` is not in `zipfile`
     """
     return _zip_extract(zipfile, [extractpath])[0]
-
-
-def csound_opcodes(opcode_dir='', libcsound_path='', user_plugins_dir='', variants=False,
-                   verbose: bool | int = False
-                   ) -> set[str]:
-    """
-    Returns the set of opcodes detected by csound
-
-    Args:
-        opcode_dir: overrides the path (OPCODE7DIR64) to search for plugins distributed
-            with csound
-        libcsound_path: path to a custom libcsound64 dll
-        user_plugins_dir: path to a custom path for user installed plugins
-        variants: if True, returns all opcode variants ("exp.a", "exp.k", etc), otherwise
-            variants are stripped
-
-    Returns:
-        a set of strings with the names of all detected opcodes
-    """
-    env = {'LIBCSOUND_INSTALL': 'false'}
-    if libcsound_path:
-        if not os.path.exists(libcsound_path):
-            raise OSError(f"The given libcsound path does not exist: '{libcsound_path}'")
-        env['LIBCSOUNDPATH'] = libcsound_path
-
-    if user_plugins_dir:
-        if not os.path.exists(user_plugins_dir):
-            raise OSError(f"The given user plugins path does not exist: '{user_plugins_dir}'")
-        env['CS_USER_PLUGINDIR'] = user_plugins_dir
-
-    if not _session.csound_found():
-        raise ImportError("csound not found, cannot query detected opcodes")
-
-    try:
-        with _env_context(**env):
-            import libcsound
-            cs = libcsound.Csound(opcodeDir=opcode_dir)
-            if verbose:
-                cs.addOption("--verbose" if not isinstance(verbose, int) else f"--verbose={verbose}")
-            # we need to call start because in the latest csound 7 (oct 2026) modules (plugins)
-            # are loaded lazy
-            cs.start()
-            opcodes = cs.getOpcodes()
-            cs.stop()
-            cs.destroy()
-            if variants:
-                out = {opcode.name for opcode in opcodes}
-            else:
-                out = {opcode.name.split(".")[0] for opcode in opcodes}
-    except (OSError, ImportError) as e:
-        _debug(f"csound (libcsound) not found: {e}")
-        out = set()
-    return out
 
 
 def _plugin_extension() -> str:
@@ -2301,68 +2220,6 @@ class MainIndex:
         manifests = list(path.glob("*.json"))
         return manifests
 
-    def _debug_plugin_recognition_failure(self, plugin: Plugin, probe_opcode: str,
-                                          detected_opcodes: set[str]) -> None:
-        """Log details that can help explain why Csound did not load a plugin."""
-        if not _session.debug:
-            return
-
-        binary = plugin.find_binary()
-        binary_name = binary.binary_filename() if binary else '<no matching binary>'
-        installed_path = self.plugin_installed_path(plugin)
-        plugin_dir = self.user_plugins_path
-        _debug(f"Plugin '{plugin.name}' was not recognized by Csound")
-        _debug(f"  Probe opcode: {probe_opcode!r}; declared opcodes: {len(plugin.opcodes)}; "
-               f"detected Csound opcodes: {len(detected_opcodes)}")
-        _debug(f"  Expected binary: {binary_name}; installed binary: {installed_path or '<not found>'}")
-        _debug(f"  Risset user plugins directory: {plugin_dir} (exists: {plugin_dir.is_dir()})")
-        for envvar in ('CS_USER_PLUGINDIR', 'OPCODE7DIR64', 'LIBCSOUNDPATH'):
-            _debug(f"  {envvar}={os.environ.get(envvar, '<unset>')}")
-        present = [opcode for opcode in plugin.opcodes if opcode in detected_opcodes]
-        _debug(f"  Declared opcodes detected from this plugin: {present[:20]}"
-               f"{' ...' if len(present) > 20 else ''}")
-        _debug(f"  Risset platform: {_session.platformid}; process architecture: {platform.machine()}; "
-               f"Csound version: {_session.csound_version_tuple}")
-        if sys.platform == 'darwin' and installed_path is not None:
-            for tool, args in (
-                ('file', ['-L', installed_path.as_posix()]),
-                ('otool', ['-L', installed_path.as_posix()]),
-                ('codesign', ['--verify', '--verbose=2', installed_path.as_posix()]),
-            ):
-                executable = shutil.which(tool)
-                if not executable:
-                    continue
-                try:
-                    result = subprocess.run([executable, *args], capture_output=True,
-                                            text=True, check=False)
-                except OSError as e:
-                    _debug(f"  Could not run {tool} diagnostics: {e}")
-                    continue
-                output = (result.stdout + result.stderr).strip()
-                _debug(f"  {tool} exit code: {result.returncode}" +
-                       (f"; output: {output}" if output else ""))
-
-    def _is_plugin_recognized_by_csound(self, plugin: Plugin) -> bool:
-        """
-        Check if a given plugin is installed
-
-        This routine queries the available opcodes in csound and checks
-        that the opcodes in plugin are present
-
-        Returns:
-            True if the plugin is recognized by csound
-        """
-        if not plugin.opcodes:
-            _debug(f"Plugin '{plugin.name}' declares no opcodes; cannot verify that Csound loaded it")
-            return False
-
-        test = plugin.opcodes[0]
-        opcodes = csound_opcodes(variants=False)
-        recognized = test in opcodes
-        if not recognized:
-            self._debug_plugin_recognition_failure(plugin, test, opcodes)
-        return recognized
-
     def plugin_installed_path(self, plugin: Plugin) -> Path | None:
         """
         Returns the path to the plugin's dll
@@ -2379,21 +2236,19 @@ class MainIndex:
         dll, _ = self.installed_path_for_dll(binfile)
         return dll
 
-    def is_plugin_installed(self, plugin: Plugin, check=True) -> bool:
+    def is_plugin_installed(self, plugin: Plugin) -> bool:
         """
         Is the given plugin installed?
 
-        It checks that the binary is in csound's path. If check is True, it
-        checks that the opcodes defined in the plugin are actually present
+        A plugin is considered installed when the binary for the current
+        platform and Csound version is present in one of the plugin search
+        paths.
 
         Arguments:
             plugin: the plugin to query
-            check: if True, we check if the opcodes declared in the plugin definition
-                are actually available
 
         Returns:
-            True if the plugin is installed. If check, we also check that the plugin is actually
-            loaded by csound
+            True if the plugin's binary is installed
         """
         binary = plugin.find_binary()
         if not binary:
@@ -2407,9 +2262,7 @@ class MainIndex:
         if dll is None:
             _debug(f"installed path for dll '{binfile}' was not found")
             return False
-        if not check:
-            return True
-        return self._is_plugin_recognized_by_csound(plugin)
+        return True
 
     def _find_manpage_source(self, opcode: str) -> tuple[Plugin, Path] | None:
         """
@@ -2660,7 +2513,7 @@ class MainIndex:
             return cached
         opcodes = []
         for plugin in self.plugins.values():
-            pluginstalled = self.is_plugin_installed(plugin, check=False)
+            pluginstalled = self.is_plugin_installed(plugin)
             for opcodename in plugin.opcodes:
                 manpage = self.parse_manpage(opcodename)
                 if not manpage:
@@ -2685,14 +2538,12 @@ class MainIndex:
             _debug(f"Clearing manpage cache: {_MANPAGES_CACHE_DIR}")
             _rm_dir(_MANPAGES_CACHE_DIR)
 
-    def install_plugin(self, plugin: Plugin, check=False) -> ErrorMsg | None:
+    def install_plugin(self, plugin: Plugin) -> ErrorMsg | None:
         """
         Install the given plugin
 
         Args:
             plugin: the plugin to install
-            check: if True, check that the opcodes defined in plugin are present
-                after installation
 
         Returns:
             None if ok, an ErrorMsg if failed
@@ -2734,13 +2585,12 @@ class MainIndex:
             return ErrorMsg(f"Installation of plugin {plugin.name} failed, binary was not found in "
                             f"the expected path: {installed_path.as_posix()}")
 
-
         self._invalidate_installed()
 
         # On macOS the plugin binaries are shipped unsigned and, on Apple
         # Silicon, the kernel refuses to load unsigned code, so csound would
-        # never recognize the plugin. Ad-hoc code-sign the installed binary
-        # regardless of ``check``: installing must yield a usable plugin.
+        # never load the plugin. Ad-hoc code-sign the installed binary:
+        # installing must yield a usable plugin.
         if platformid.startswith('macos'):
             if shutil.which('codesign'):
                 _debug(f"Code-signing installed plugin '{installed_path.as_posix()}'")
@@ -2748,20 +2598,6 @@ class MainIndex:
             else:
                 _debug("The 'codesign' tool was not found, the installed plugin "
                        "could not be code-signed")
-
-        # installation succeeded, check that it works
-        if not self.is_plugin_installed(plugin, check=check):
-            if not check:
-                return ErrorMsg(f"Tried to install plugin {plugin.name}, but the binary"
-                                f" is not present.")
-            else:
-                probe_opcode = plugin.opcodes[0] if plugin.opcodes else '<none declared>'
-                return ErrorMsg(f"Tried to install plugin {plugin.name}, but opcode "
-                                f"{probe_opcode}, which is provided by this plugin, "
-                                f"is not reported by Csound. The binary was installed at "
-                                f"{installed_path.as_posix()} (plugins directory: {installpath.as_posix()}). "
-                                f"Check the debug output for Csound's plugin search paths, detected opcode "
-                                f"count, and any platform or dynamic-library loading errors.")
 
         # Install assets, if any
         assetfiles = []
@@ -2831,7 +2667,7 @@ class MainIndex:
         return d
 
     def available_plugins(self, platformid: str = '', csound_version: int = 0, installed_only=False,
-                          not_installed_only=False, check=True
+                          not_installed_only=False
                           ) -> list[Plugin]:
         if not platformid:
             platformid = _session.platformid
@@ -2842,9 +2678,9 @@ class MainIndex:
         plugins = []
         for plugin in self.plugins.values():
             if plugin.find_binary(platformid=platformid, csound_version=csound_version):
-                if installed_only and not self.is_plugin_installed(plugin, check=check):
+                if installed_only and not self.is_plugin_installed(plugin):
                     continue
-                elif not_installed_only and self.is_plugin_installed(plugin, check=check):
+                elif not_installed_only and self.is_plugin_installed(plugin):
                     continue
                 plugins.append(plugin)
         return plugins
@@ -3242,7 +3078,7 @@ def _compile_docs(index: MainIndex, dest: Path, makeindex=True,
     shutil.copy(syntaxhighlightingcss, css_folder)
 
     for plugin in index.plugins.values():
-        if onlyinstalled and not index.is_plugin_installed(plugin, check=False):
+        if onlyinstalled and not index.is_plugin_installed(plugin):
             continue
         doc_folder = plugin.resolve_doc_folder()
         if doc_folder is None:
@@ -3652,42 +3488,42 @@ def cmd_resetcache(args) -> str:
 
 def cmd_csound_install(args) -> str:
     """
-    Install csound via libcsound's bootstrapping installer
+    Install Csound via getcsound's bootstrapping installer
 
-    Importing ``libcsound`` triggers the download and installation of a
-    portable csound 7 build whenever no csound installation can be found.
-    Since risset imports libcsound with automatic installation disabled
-    (see ``_csoundlib_version``), this command explicitly imports it with
-    installation enabled.
-
-    If csound is already installed the installation is skipped, unless
-    ``--force`` is given.
+    ``getcsound`` runs the official Csound 7 installers bundled with the
+    package. If Csound is already installed the installation is skipped,
+    unless ``--force`` is given.
 
     On Windows the installer needs Administrator rights (it installs
     machine-wide), so it should be run from an elevated session.
     """
-    try:
-        _csoundlib_version()
-        alreadyinstalled = True
-    except (OSError, ImportError):
-        alreadyinstalled = False
+    import getcsound
 
-    if alreadyinstalled and not args.force:
+    alreadyinstalled = False
+    if not args.force:
+        try:
+            _csoundlib_version()
+            alreadyinstalled = True
+        except (OSError, ImportError):
+            pass
+
+    if alreadyinstalled:
         _info("csound is already installed")
         _info("Use 'risset csound install --force' to reinstall it")
         return ''
 
     _info("Installing csound...")
     try:
-        with _env_context(LIBCSOUND_INSTALL='true'):
-            import libcsound
-            version = libcsound.VERSION
-    except Exception as e:
+        installation = getcsound.install_csound(quiet=False)
+    except getcsound.GetCsoundError as e:
         return f"Could not install csound: {e}"
 
-    major = version // 1000
-    minor = (version - major * 1000) // 10
-    _info(f"csound {major}.{minor} installed successfully")
+    try:
+        major, minor = _csoundlib_version()
+    except (OSError, ImportError):
+        _info(f"Csound installed successfully at {installation.libpath}")
+    else:
+        _info(f"Csound {major}.{minor} installed successfully")
     return ''
 
 
@@ -3853,7 +3689,7 @@ def cmd_dev_codesign(idx: MainIndex, args) -> str:
     if _session.platform != 'macos':
         return f"Code signing is only available for macos, not for '{_session.platform}'"
 
-    plugins = idx.available_plugins(installed_only=True, check=False)
+    plugins = idx.available_plugins(installed_only=True)
     dylibs = []
     for plugin in plugins:
         info = idx.installed_plugin_info(plugin)
@@ -3912,7 +3748,7 @@ def cmd_info(idx: MainIndex, args) -> str:
         'csound-version': ".".join(str(part) for part in _session.csound_version_tuple),
         'csound-installed': idx.csound_installed,
         'installed-plugins': [plugin.name for plugin in idx.plugins.values()
-                              if idx.is_plugin_installed(plugin, check=False)]
+                              if idx.is_plugin_installed(plugin)]
     }
     if args.full:
         d['plugins'] = idx.list_plugins_as_dict()
@@ -4194,7 +4030,7 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""\
             relevant environment variables:
-              LIBCSOUNDPATH         Path to the libcsound library used to query opcodes
+              LIBCSOUNDPATH         Path to the Csound shared library
               CS_USER_PLUGINDIR     Override the directory where user plugins are installed
               OPCODE7DIR64          Path to csound's system opcodes"""))
     flag(parser, "--debug", help="Print debug information")

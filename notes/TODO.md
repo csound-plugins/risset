@@ -41,7 +41,7 @@ rather than active. A proper fix (e.g. `_initialized` guard or module-level
 factory + explicit config object) should be done together with [14].
 
 ## [20] Narrow overly broad `except Exception` handlers (TODO)
-Several command handlers (`cmd_csound_install`, `cmd_makedocs`, `cmd_rm`,
+Several command handlers (`cmd_makedocs`, `cmd_rm`,
 `MainIndex(...)` creation in `main()`) catch `Exception` and return `str(e)`,
 losing tracebacks even with `--debug`. Also `IndexItem.read_definition` retries
 the git update on any error. Future work: narrow to `OSError/RuntimeError`,
