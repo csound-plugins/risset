@@ -16,7 +16,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
 
       - name: run pure-python tests
-        run: python test/test_version_range.py
+        run: |
+          python -m pip install getcsound
+          python test/test_version_range.py
+          python test/test_version_detection.py
 
       - name: install csound 7 (develop)
         run: |

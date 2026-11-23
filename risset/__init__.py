@@ -40,6 +40,8 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from typing import Any, Callable
 
+    from getcsound import CsoundInstallation
+
 
 class PlatformNotSupportedError(Exception):
     """Raised when the current platform is not supported"""
@@ -212,41 +214,189 @@ def _platform_architecture() -> str:
     raise RuntimeError(f"** Architecture not supported (machine='{machine}', {bits=}, {linkage=})")
 
 
+# Patterns used to determine the Csound version from an installation without
+# loading the library. Csound's build defines APIVERSION as "<major>.<minor>"
+# and uses it for the library soname (Linux), the framework version (macOS) and
+# the default plugin directory.
+_SO_VERSION_RE = re.compile(r'\.so\.(\d+)\.(\d+)(?:\.\d+)?$')
+_FRAMEWORK_VERSION_RE = re.compile(r'[/\\]Versions[/\\](\d+)\.(\d+)(?:\.\d+)?(?:[/\\]|$)')
+_PLUGIN_DIR_VERSION_RES = (
+    re.compile(r'csound[/\\](\d+)\.(\d+)[/\\]plugins'),
+    re.compile(r'[/\\]plugins(?:64)?-(\d+)\.(\d+)(?:[/\\]|$)'),
+)
+_EMBEDDED_PLUGIN_DIR_VERSION_RE = re.compile(rb'csound[/\\](\d+)\.(\d+)[/\\]plugins')
+# csound7_64.dll carries the major version; the legacy name csound64.dll does
+# not (and is used by both csound 6 and some csound 7 builds)
+_WIN_CSOUND_DLL_RE = re.compile(r'^csound(\d+)_64\.dll$', re.IGNORECASE)
+
+# The host application can set this when risset cannot locate or load the
+# library itself (e.g. Csound embedded inside another application)
+LIBCSOUND_VERSION_ENV = "LIBCSOUND_VERSION"
+_LIBCSOUND_VERSION_ENV_RE = re.compile(r'(\d+)(?:\.(\d+))?(?:\.[0-9]+)*')
+
+
+def _csoundlib_version_from_env() -> tuple[int, int] | None:
+    """
+    Determine the csound version from the environment
+
+    When Csound is embedded in another application (for example CsoundQt) the
+    host process can communicate with, and knows the version of, the Csound
+    library, while risset cannot find it. In that case the host sets
+    ``LIBCSOUND_VERSION`` and risset uses it instead of trying to locate or
+    query the library.
+
+    The value is a version string, ``<major>[.<minor>[.<patch>...]]`` (for
+    example ``7.0`` or ``7.0.2``). The patch component is ignored. An empty
+    value is treated as unset.
+
+    Returns:
+        the version as (major: int, minor: int) tuple, or None if the
+        variable is not set
+
+    Raises:
+        ImportError: if the variable is set but cannot be parsed
+    """
+    raw = os.environ.get(LIBCSOUND_VERSION_ENV)
+    if raw is None or not raw.strip():
+        return None
+
+    text = raw.strip()
+    match = _LIBCSOUND_VERSION_ENV_RE.fullmatch(text)
+    if match is None:
+        raise ImportError(
+            f"Invalid {LIBCSOUND_VERSION_ENV} value '{raw}'. Expected a "
+            f"Csound version like '7.0'"
+        )
+    major = int(match.group(1))
+    minor = int(match.group(2)) if match.group(2) is not None else 0
+    return major, minor
+
+
+def _csoundlib_version_from_path(installation: CsoundInstallation) -> tuple[int, int] | None:
+    """
+    Determine the csound version without loading the library
+
+    The Csound build encodes the version as ``<major>.<minor>`` in the
+    platform-specific installation metadata:
+
+    * Linux: the library soname (``libcsound64.so.7.0``)
+    * macOS: the framework version directory
+      (``CsoundLib64.framework/Versions/7.0/CsoundLib64``)
+    * Windows: the DLL name only carries the major version
+      (``csound7_64.dll``); the full version can be read from the default
+      plugin directory string embedded in the DLL
+
+    The plugin directory is checked as well, since it also carries the
+    version (``.../csound/7.0/plugins64``, ``.../plugins64-7.0``).
+
+    This makes it possible to query the version when ``ctypes`` (and
+    therefore libffi) is not available.
+
+    Returns:
+        the version as (major: int, minor: int) tuple, or None if the
+        version could not be determined
+    """
+    libpath = Path(installation.libpath)
+    candidates = [libpath.as_posix()]
+    if installation.plugindir is not None:
+        candidates.append(Path(installation.plugindir).as_posix())
+
+    for text in candidates:
+        for regex in (_SO_VERSION_RE, _FRAMEWORK_VERSION_RE):
+            match = regex.search(text)
+            if match is not None:
+                return int(match.group(1)), int(match.group(2))
+        for regex in _PLUGIN_DIR_VERSION_RES:
+            match = regex.search(text)
+            if match is not None:
+                return int(match.group(1)), int(match.group(2))
+
+    # The library names its default plugin directory
+    # (e.g. "csound/7.0/plugins64"), which encodes the full version
+    try:
+        data = libpath.read_bytes()
+    except OSError:
+        data = b''
+    match = _EMBEDDED_PLUGIN_DIR_VERSION_RE.search(data)
+    if match is not None:
+        return int(match.group(1)), int(match.group(2))
+
+    # On Windows the DLL name only encodes the major version
+    match = _WIN_CSOUND_DLL_RE.match(libpath.name)
+    if match is not None:
+        return int(match.group(1)), 0
+    return None
+
+
 def _csoundlib_version() -> tuple[int, int]:
     """
     Returns a tuple (major, minor) using the csound api
 
-    The Csound installation is located with :mod:`getcsound` (which honors
-    ``LIBCSOUNDPATH``) and its shared library is queried through ``ctypes``, so
-    no Python binding to Csound is needed.
+    ``LIBCSOUND_VERSION`` takes precedence over everything else: it allows an
+    application embedding Csound (and knowing its version) to provide it when
+    risset cannot find the library itself
+    (see :func:`_csoundlib_version_from_env`).
+
+    Otherwise the Csound installation is located with :mod:`getcsound` (which
+    honors ``LIBCSOUNDPATH``) and its shared library is queried through
+    ``ctypes``, so no Python binding to Csound is needed.
+
+    If ``ctypes`` cannot be imported (it needs libffi), the version is
+    determined from the installation metadata instead
+    (see :func:`_csoundlib_version_from_path`), so that a broken libffi does
+    not hide an otherwise usable Csound installation.
 
     Returns:
         the version as (major: int, minor: int) tuple.
 
     Raises:
         OSError: if the Csound shared library could not be loaded
+        ImportError: if the version could not be determined (for example
+            because libffi is unavailable and the installation carries no
+            version information), or if ``LIBCSOUND_VERSION`` is invalid
     """
-    from getcsound import find_csound
+    version = _csoundlib_version_from_env()
+    if version is not None:
+        _debug(f"Using Csound {version[0]}.{version[1]} from "
+               f"{LIBCSOUND_VERSION_ENV}")
+    else:
+        from getcsound import find_csound
 
-    installation = find_csound()
-    if installation is None:
-        raise ImportError("Csound was not found")
+        installation = find_csound()
+        if installation is None:
+            raise ImportError("Csound was not found")
 
-    # Expose the installation to the rest of the process through
-    # LIBCSOUNDPATH/OPCODE7DIR64. On Windows this also adds Csound's bin
-    # directory to PATH, which is needed to load its dependencies.
-    installation.update_environ()
+        # Expose the installation to the rest of the process through
+        # LIBCSOUNDPATH/OPCODE7DIR64. On Windows this also adds Csound's bin
+        # directory to PATH, which is needed to load its dependencies.
+        installation.update_environ()
 
-    try:
-        import ctypes
-        dll = ctypes.CDLL(str(installation.libpath))
-        dll.csoundGetVersion.restype = ctypes.c_int32
-        versionid = dll.csoundGetVersion()
-    except OSError as e:
-        raise OSError(f"Could not load the Csound library from "
-                      f"'{installation.libpath}': {e}") from e
-    major = versionid // 1000
-    minor = (versionid - major*1000) // 10
+        try:
+            import ctypes
+        except ImportError as e:
+            # ctypes needs libffi; if that is missing we can still tell the
+            # version from the installation itself
+            version = _csoundlib_version_from_path(installation)
+            if version is None:
+                raise ImportError(
+                    f"ctypes is not available ({e}) and the Csound version could "
+                    f"not be determined from '{installation.libpath}'"
+                ) from e
+            _debug(f"ctypes is not available ({e}); using Csound "
+                   f"{version[0]}.{version[1]} from the installation path")
+        else:
+            try:
+                dll = ctypes.CDLL(str(installation.libpath))
+                dll.csoundGetVersion.restype = ctypes.c_int32
+                versionid = dll.csoundGetVersion()
+            except OSError as e:
+                raise OSError(f"Could not load the Csound library from "
+                              f"'{installation.libpath}': {e}") from e
+            major = versionid // 1000
+            minor = (versionid - major*1000) // 10
+            version = (major, minor)
+
+    major, minor = version
     if major < 7:
         raise ImportError(
             f"Csound 6 is no longer supported by risset (found Csound "
@@ -339,12 +489,17 @@ class _Session:
 
     @staticmethod
     def _get_csound_version_tuple() -> tuple[int, int, str]:
+        # The idea is that risset should always work, so if
         try:
             major, minor = _csoundlib_version()
-            return major, minor, ''
-        except (OSError, ImportError) as e:
-            # assume major version 7
-            return 7, 0, f"csound not found: {e}"
+            msg = ''
+        except OSError as e:
+            major, minor = 7, 0
+            msg = f"csound not found: {e}"
+        except ImportError as e:
+            major, minor = 7, 0
+            msg = f"Could not determine the csound version: {e}"
+        return major, minor, msg
 
     @property
     def csound_version(self) -> int:
@@ -3537,6 +3692,12 @@ def cmd_list_installed_opcodes(plugins_index: MainIndex, args) -> str:
     """
     Print a list of installed opcodes
 
+    Since we don't probe if a plugin is recognized by csound, we only
+    list opcodes present in installed plugins, without checking if
+    csound actually lists them as installed
+
+    A user can always
+
     """
     for opcode in plugins_index.defined_opcodes():
         if args.all or opcode.installed:
@@ -4031,6 +4192,7 @@ def main():
         epilog=textwrap.dedent("""\
             relevant environment variables:
               LIBCSOUNDPATH         Path to the Csound shared library
+              LIBCSOUND_VERSION     Csound version (major.minor), used instead of querying it
               CS_USER_PLUGINDIR     Override the directory where user plugins are installed
               OPCODE7DIR64          Path to csound's system opcodes"""))
     flag(parser, "--debug", help="Print debug information")

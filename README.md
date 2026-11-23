@@ -184,6 +184,10 @@ risset [global-options] <command> [command-options] [arguments]
 Risset also reads these environment variables:
 
 * `LIBCSOUNDPATH`: Path to the Csound shared library.
+* `LIBCSOUND_VERSION`: Csound version as `<major>.<minor>` (e.g. `7.0`). When
+  set, risset uses it instead of locating and querying the library. This is
+  meant for applications embedding Csound (e.g. CsoundQt) that call risset
+  and can provide the version themselves.
 * `CS_USER_PLUGINDIR`: Override the user plugin directory.
 * `OPCODE7DIR64`: Path to Csound's system opcodes.
 
