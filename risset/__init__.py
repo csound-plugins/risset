@@ -2260,7 +2260,8 @@ class MainIndex:
     def build_documentation(self,
                             dest: Path | None = None,
                             buildhtml=True,
-                            onlyinstalled=False
+                            onlyinstalled=False,
+                            splitindex=False
                             ) -> Path:
         """
         Build the documentation for the plugins indexed
@@ -2270,6 +2271,8 @@ class MainIndex:
             buildhtml: if True, build the html manual from the given markdown docs
             onlyinstalled: if True, only the documentation for the plugins/opcodes actually installed
                 is generated
+            splitindex: if True, generate one index page per plugin (index-<plugin>.md) and make
+                the general index link to them instead of listing all opcodes
 
         Returns:
             the path where the documentation was placed
@@ -2282,7 +2285,8 @@ class MainIndex:
         windows       C:/Users/$USERNAME/AppData/Local/risset/man
         ===========   ===========================================
         """
-        return _generate_documentation(self, dest=dest, buildhtml=buildhtml, onlyinstalled=onlyinstalled)
+        return _generate_documentation(self, dest=dest, buildhtml=buildhtml,
+                                       onlyinstalled=onlyinstalled, splitindex=splitindex)
 
     def _parse_plugin(self, pluginname: str) -> Plugin | None:
         pluginsource = self.pluginsources.get(pluginname)
@@ -3161,7 +3165,8 @@ def _generate_documentation(index: MainIndex,
                             dest: Path | None = None,
                             buildhtml=True,
                             onlyinstalled=False,
-                            opcodesxml: Path | None = None
+                            opcodesxml: Path | None = None,
+                            splitindex=False
                             ) -> Path:
     """
     Generate documentation for the plugins
@@ -3173,13 +3178,15 @@ def _generate_documentation(index: MainIndex,
         onlyinstalled: if True, only generate docs for installed plugins
         opcodesxml: if given, generate an opcodes.xml compatible file with the opcodes syntax and
             description and saves it at the given path
+        splitindex: if True, generate one index page per plugin (index-<plugin>.md) and make
+            the general index link to them instead of listing all opcodes
 
     Raises RuntimeExce
     """
     if dest is None:
         dest = RISSET_GENERATED_DOCS
     _compile_docs(index=index, dest=dest / "docs", makeindex=True,
-                  onlyinstalled=onlyinstalled)
+                  onlyinstalled=onlyinstalled, splitindex=splitindex)
 
     if opcodesxml:
         xmlstr = index.generate_opcodes_xml()
@@ -3204,7 +3211,7 @@ def _generate_documentation(index: MainIndex,
 
 
 def _compile_docs(index: MainIndex, dest: Path, makeindex=True,
-                  onlyinstalled=False) -> None:
+                  onlyinstalled=False, splitindex=False) -> None:
     """
     Gather all manpages and generate a mkdocs compatible docs folder
 
@@ -3213,6 +3220,7 @@ def _compile_docs(index: MainIndex, dest: Path, makeindex=True,
         dest: destination path of the documentation
         makeindex: generate an index file
         onlyinstalled: if True, only generate documentation for installed plugins/opcodes
+        splitindex: if True, generate one index page per plugin
 
     """
     dest = dest.expanduser().absolute()
@@ -3255,7 +3263,7 @@ def _compile_docs(index: MainIndex, dest: Path, makeindex=True,
             _debug(f"No assets to copy for plugin {plugin.name}")
 
     if makeindex:
-        _docs_generate_index(index, dest / "index.md")
+        _docs_generate_index(index, dest / "index.md", splitindex=splitindex)
 
 
 _MANPAGE_SYNTAX_TAG_RE = re.compile(r"^\s*#+\s+[s|S]yntax\s*$")
@@ -3414,32 +3422,109 @@ def _manpage_parse(manpage: Path, opcode: str) -> ManPage | None:
                    example=example)
 
 
-def _docs_generate_index(index: MainIndex, outfile: Path) -> None:
+def _manpage_csd_example(manpage: Path) -> str | None:
+    """
+    Extract the first complete CSD example from a manpage
+
+    A complete example is one enclosed in ``<CsoundSynthesizer>`` /
+    ``</CsoundSynthesizer>`` tags. The first such example in the page is
+    returned, with the tags included.
+
+    Returns:
+        the example as a string, or None if no complete CSD example was found
+    """
+    lines = manpage.read_text(encoding="utf-8").splitlines()
+    start: int | None = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if start is None:
+            if s == "<CsoundSynthesizer>":
+                start = i
+        elif s == "</CsoundSynthesizer>":
+            # drop stray markdown code-fence markers (some manpages close the
+            # fence before the closing tag)
+            body = [line.rstrip() for line in lines[start:i + 1]
+                    if not line.strip().startswith(("```", "~~~"))]
+            return "\n".join(body) + "\n"
+    return None
+
+
+def _docs_plugin_content(plugin: Plugin) -> tuple[str, str, list[tuple[str, str]]]:
+    """
+    Return the descriptions of a plugin and the opcodes which have a manpage
+
+    Returns:
+        a tuple (short description, long description, [(opcode, abstract), ...]),
+        where the opcodes are sorted by name
+    """
+    opcodes: list[tuple[str, str]] = []
+    for opcode in sorted(plugin.opcodes):
+        manpage = plugin.manpage(opcode)
+        if not manpage:
+            _debug(f"opcode {opcode} has no manpage")
+            continue
+        parsedmanpage = _manpage_parse(manpage, opcode)
+        if not parsedmanpage or not parsedmanpage.abstract:
+            _errormsg(f"Could not get abstract for opcode {opcode}")
+            continue
+        opcodes.append((opcode, parsedmanpage.abstract))
+    short_description = plugin.short_description or f"Opcodes provided by the {plugin.name} plugin"
+    return short_description, plugin.long_description, opcodes
+
+
+def _docs_plugin_body(short_description: str, long_description: str,
+                      opcodes: list[tuple[str, str]]) -> list[str]:
+    """
+    Return the markdown lines describing a plugin: its short and long
+    descriptions followed by a comma-separated list of its opcodes
+    """
+    lines = [short_description + '\n']
+    if long_description:
+        lines.append(long_description + '\n')
+    if opcodes:
+        lines.append(", ".join(f"[{opcode}](opcodes/{opcode}.md)" for opcode, _ in opcodes) + '\n')
+    return lines
+
+
+def _docs_generate_index(index: MainIndex, outfile: Path, splitindex=False) -> None:
     """
     Generate an index for the documentation
+
+    If `splitindex` is True, a per-plugin index page (`index-<plugin>.md`) is
+    written next to `outfile`. In that case the general index starts with a
+    list of links to the plugin sections, and each plugin section has a heading
+    linking to the plugin's own index page, followed by the plugin's
+    descriptions and a comma-separated list of its opcodes.
 
     Arguments:
         index: the main index
         outfile: the path to write the index to (normally an index.md file)
+        splitindex: if True, generate one index page per plugin
     """
     lines: list[str] = []
     _ = lines.append
     _("# Plugins\n")
     plugins = sorted(index.plugins.values(), key=lambda plugin: plugin.name)
+    if splitindex:
+        for plugin in plugins:
+            _(f"* [{plugin.name}](#{plugin.name})")
+        _("")
     for plugin in plugins:
-        _(f"## {plugin.name}\n")
-        _(plugin.short_description + '\n')
-        opcodes = sorted(plugin.opcodes)
-        for opcode in opcodes:
-            manpage = plugin.manpage(opcode)
-            if not manpage:
-                _debug(f"opcode {opcode} has no manpage")
-                continue
-            parsedmanpage = _manpage_parse(manpage, opcode)
-            if not parsedmanpage or not parsedmanpage.abstract:
-                _errormsg(f"Could not get abstract for opcode {opcode}")
-                continue
-            _(f"  * [{opcode}](opcodes/{opcode}.md): {parsedmanpage.abstract}")
+        short_description, long_description, opcodes = _docs_plugin_content(plugin)
+        if splitindex:
+            _(f"## [{plugin.name}](index-{plugin.name}.md)\n")
+            pluginlines = [f"# [{plugin.name}](index.md)\n"]
+            pluginlines.extend(_docs_plugin_body(short_description, long_description, opcodes))
+            pluginindex = outfile.parent / f"index-{plugin.name}.md"
+            _debug(f"Writing plugin index to {pluginindex}")
+            with open(pluginindex, "w", encoding="utf-8") as f:
+                f.write("\n".join(pluginlines))
+            lines.extend(_docs_plugin_body(short_description, long_description, opcodes))
+        else:
+            _(f"## {plugin.name}\n")
+            _(short_description + '\n')
+            lines.extend(f"  * [{opcode}](opcodes/{opcode}.md): {abstract}"
+                         for opcode, abstract in opcodes)
 
         _("")
     with open(outfile, "w", encoding="utf-8") as f:
@@ -3583,8 +3668,12 @@ def cmd_man(idx: MainIndex, args) -> str:
         --path      - Do not open manpage, only print the path
         --external  - Open file in external app. This is only used when opening the markdown page. Without this
                       the markdown is output to the terminal
+        --example   - Show the first complete CSD example of the manpage instead of the manpage itself.
+                      With --simplepath, the example is saved to a temporary .csd file and its path printed
         opcode      - opcode(s) to get manpage of. Can be a wildcard
     """
+    if args.example and args.path:
+        return "man: --example cannot be combined with --path"
     opcodes: list[Opcode] = []
     if args.html and not args.markdown:
         fmt = "html"
@@ -3594,6 +3683,8 @@ def cmd_man(idx: MainIndex, args) -> str:
         opcodes.extend(opcode for opcode in idx.defined_opcodes()
                        if fnmatch.fnmatch(opcode.name, pattern))
     if not opcodes:
+        if args.example:
+            return "man: --example needs an opcode"
         # open the index
         htmlidx = RISSET_GENERATED_DOCS / "site" / "index.html"
         if not htmlidx.exists():
@@ -3606,7 +3697,19 @@ def cmd_man(idx: MainIndex, args) -> str:
             if not path:
                 _errormsg(f"No manpage for opcode {opcode.name}")
                 continue
-            if args.path:
+            if args.example:
+                example = _manpage_csd_example(path)
+                if example is None:
+                    _errormsg(f"No complete CSD example found in the manpage for opcode {opcode.name}")
+                    continue
+                if args.simplepath:
+                    fd, csdpath = tempfile.mkstemp(prefix=f"risset-{opcode.name}-", suffix=".csd")
+                    with os.fdopen(fd, "w", encoding="utf-8") as f:
+                        f.write(example)
+                    print(csdpath)
+                else:
+                    _print_csd_example(example, style=args.theme)
+            elif args.path:
                 # just print the path
                 print(f"{opcode.name}:{str(path)}")
             elif args.simplepath:
@@ -3872,6 +3975,8 @@ def cmd_makedocs(idx: MainIndex, args) -> str:
 
     Options:
         --onlyinstalled: if True, only generate documentation for installed opcodes
+        --split-index: if True, generate one index page per plugin and make the general index
+            link to it
         --outfolder: if given the documentation is placed in this folder. Otherwise, it is
             placed in RISSET_GENERATED_DOCS
     """
@@ -3879,7 +3984,7 @@ def cmd_makedocs(idx: MainIndex, args) -> str:
 
     try:
         _generate_documentation(idx, dest=Path(outfolder), buildhtml=True, onlyinstalled=args.onlyinstalled,
-                                opcodesxml=RISSET_OPCODESXML)
+                                opcodesxml=RISSET_OPCODESXML, splitindex=args.split_index)
     except Exception as e:
         return str(e)
 
@@ -4148,6 +4253,16 @@ def _print_file(path: Path) -> None:
     print(text)
 
 
+def _pygments_style(style: str) -> str:
+    """ Map a user-facing theme name to a pygments style name """
+    if style == 'dark':
+        return 'fruity'
+    if style == 'light':
+        return 'friendly'
+    from pygments.styles import STYLE_MAP
+    return style if style in STYLE_MAP else 'default'
+
+
 def _show_markdown_file(path: Path, style='dark') -> None:
     if not _running_from_terminal():
         _open_in_default_application(str(path))
@@ -4156,19 +4271,26 @@ def _show_markdown_file(path: Path, style='dark') -> None:
     from pygments import highlight
     from pygments.formatters import TerminalTrueColorFormatter
     from pygments.lexers import MarkdownLexer
-    from pygments.styles import STYLE_MAP
     # from pygments.formatters import TerminalFormatter
     code = Path(path).read_text(encoding="utf-8")
-    if style == 'dark':
-        style = 'fruity'
-    elif style == 'light':
-        style = 'friendly'
-    else:
-        if style not in STYLE_MAP:
-            style = 'default'
-
-    print(highlight(code, MarkdownLexer(), TerminalTrueColorFormatter(style=style)))
+    print(highlight(code, MarkdownLexer(), TerminalTrueColorFormatter(style=_pygments_style(style))))
     # print(highlight(code, MarkdownLexer(), TerminalFormatter()))
+
+
+def _print_csd_example(code: str, style='dark') -> None:
+    """
+    Print a CSD example to stdout, with syntax highlighting if stdout is a
+    terminal and colors are enabled
+    """
+    if not sys.stdout.isatty() or 'NO_COLOR' in os.environ or _session.no_color:
+        print(code)
+        return
+
+    from pygments import highlight
+    from pygments.formatters import TerminalTrueColorFormatter
+    from pygments.lexers import get_lexer_by_name
+    print(highlight(code, get_lexer_by_name("csound"),
+                    TerminalTrueColorFormatter(style=_pygments_style(style))))
 
 
 def main():
@@ -4242,6 +4364,9 @@ def main():
     makedocs_cmd = subparsers.add_parser("makedocs", help="Build the documentation for all defined plugins. "
                                                           "This depends on mkdocs being installed")
     makedocs_cmd.add_argument("--onlyinstalled", action="store_true", help="Build docs only for installed plugins")
+    makedocs_cmd.add_argument("--split-index", dest="split_index", action="store_true",
+                              help="Generate one index page per plugin (index-<plugin>.md) and link to it "
+                                   "from the general index")
     makedocs_cmd.add_argument("-o", "--outfolder", help="Destination folder to place the documentation",
                               default='')
     makedocs_cmd.set_defaults(func=cmd_makedocs)
@@ -4261,6 +4386,10 @@ def main():
     fmtgroup.add_argument("--html", action="store_true",
                           help="Opens the .html version of the manpage in the default browser (or outputs the path"
                                " with the --path option)")
+    fmtgroup.add_argument("--example", action="store_true",
+                          help="Show the first complete CSD example of the manpage instead of the manpage itself. "
+                               "With --simplepath the example is saved to a temporary .csd file and its path "
+                               "is printed")
     man_cmd.add_argument("-e", "--external", action="store_true",
                          help="Open the man page in the default app. This is only"
                               " used when opening the markdown man page.")

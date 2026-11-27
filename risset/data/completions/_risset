@@ -159,6 +159,7 @@ _risset() {
                 makedocs)
                     _arguments \
                         '--onlyinstalled[Build docs only for installed plugins]' \
+                        '--split-index[Generate one index page per plugin]' \
                         '(-o --outfolder)'{-o,--outfolder}'[Destination folder to place the documentation]:folder:_files -/'
                     ;;
                 man)
@@ -167,6 +168,7 @@ _risset() {
                         '(-s --simplepath)'{-s,--simplepath}'[Print just the path of the manual page]' \
                         '(-m --markdown)'{-m,--markdown}'[Use the .md page instead of the .html version]' \
                         '--html[Open the .html version of the manpage]' \
+                        '--example[Show the first complete CSD example of the manpage]' \
                         '(-e --external)'{-e,--external}'[Open the man page in the default app]' \
                         '--theme=[Style used when displaying markdown files]:theme:(dark light gruvbox-dark gruvbox-light material fruity native)' \
                         '*:opcode:_risset_opcodes'

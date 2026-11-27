@@ -303,6 +303,10 @@ risset man [options] [<opcode> ...]
 
 * `-p, --path`: Print `<opcode>:<path>` for each manual page.
 * `-s, --simplepath`: Print only each manual-page path.
+* `--example`: Print the first complete CSD example from the opcode's manual
+  page (an example enclosed in `<CsoundSynthesizer>` tags), with syntax
+  highlighting when writing to a terminal. Combined with `--simplepath`, the
+  example is saved to a temporary `.csd` file and that path is printed instead.
 * `-m, --markdown`: Use the Markdown page (the default format).
 * `--html`: Open the HTML page in the default browser. `--html` and `--markdown`
   are mutually exclusive.
@@ -316,10 +320,15 @@ risset man [options] [<opcode> ...]
 Build documentation for plugin opcodes (requires **mkdocs**):
 
 ```text
-risset makedocs [--onlyinstalled] [-o DIRECTORY]
+risset makedocs [--onlyinstalled] [--split-index] [-o DIRECTORY]
 ```
 
 * `--onlyinstalled`: Build documentation only for installed plugins.
+* `--split-index`: Generate one index page per plugin (`index-<plugin>.md`).
+  The general `index.md` then starts with a list of links to the plugin
+  sections, and each plugin section has a heading linking to the plugin's own
+  index page, followed by the plugin's short and long descriptions and a
+  comma-separated list of its opcodes.
 * `-o, --outfolder DIRECTORY`: Write documentation to this directory.
 
 ### `info`

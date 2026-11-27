@@ -75,6 +75,7 @@ complete -f -c risset -n "__fish_seen_subcommand_from show" -a "(__risset_plugin
 # --- makedocs ----------------------------------------------------------------
 
 complete -f -c risset -n "__fish_seen_subcommand_from makedocs" -l onlyinstalled -d 'Build docs only for installed plugins'
+complete -f -c risset -n "__fish_seen_subcommand_from makedocs" -l split-index -d 'Generate one index page per plugin'
 complete -f -c risset -n "__fish_seen_subcommand_from makedocs" -o o -l outfolder -d 'Destination folder to place the documentation' -r
 
 # --- man ---------------------------------------------------------------------
@@ -83,6 +84,7 @@ complete -f -c risset -n "__fish_seen_subcommand_from man" -o p -l path -d 'Only
 complete -f -c risset -n "__fish_seen_subcommand_from man" -o s -l simplepath -d 'Print just the path of the manual page'
 complete -f -c risset -n "__fish_seen_subcommand_from man" -o m -l markdown -d 'Use the .md page instead of the .html version'
 complete -f -c risset -n "__fish_seen_subcommand_from man" -l html -d 'Open the .html version of the manpage'
+complete -f -c risset -n "__fish_seen_subcommand_from man" -l example -d 'Show the first complete CSD example of the manpage'
 complete -f -c risset -n "__fish_seen_subcommand_from man" -o e -l external -d 'Open the man page in the default app'
 complete -f -c risset -n "__fish_seen_subcommand_from man" -l theme -d 'Style used when displaying markdown files' -x -a 'dark light gruvbox-dark gruvbox-light material fruity native'
 complete -f -c risset -n "__fish_seen_subcommand_from man" -a "(__risset_opcodes)" -d 'Opcode'
