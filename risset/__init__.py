@@ -31,8 +31,8 @@ import stat
 import subprocess
 import tempfile
 import textwrap
+import time
 import urllib.parse
-from dataclasses import asdict as _asdict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -1058,10 +1058,6 @@ class Plugin:
         """
         return self.cloned_path / self.manifest_relative_path / "risset.json"
 
-    def asdict(self) -> dict:
-        d = _asdict(self)
-        return d
-
     def manpage(self, opcode: str) -> Path | None:
         """
         Returns the path to the man page for opcode
@@ -1172,20 +1168,6 @@ class InstalledPluginInfo:
         return _version_tuple(self.versionstr) if self.versionstr and self.versionstr != UNKNOWN_VERSION else (0, 0, 0)
 
 
-def _main_repository_path() -> Path:
-    """
-    Get the path of the main data repository
-
-    The main repository is the repository holding risset's main index.
-    The main index is a .json file with the name "rissetindex.json" where
-    all plugins and other resources are indexed.
-
-    The path returned here determines where this repository should be
-    cloned locally
-    """
-    return RISSET_ROOT / "risset-data"
-
-
 def user_plugins_path(version: int | tuple[int, int] | None = None) -> Path:
     """
     Return the install path for user plugins
@@ -1200,16 +1182,16 @@ def user_plugins_path(version: int | tuple[int, int] | None = None) -> Path:
         the user plugins path, as a Path object. It does not need to exist
     """
     if version is None:
-        version = _session.csound_version_tuple[0]
-        major, minor = version, 0
+        major = _session.csound_version_tuple[0]
     elif isinstance(version, tuple):
-        major, minor = version[0], 0
+        major = version[0]
     elif isinstance(version, int):
-        major, minor = version, 0
+        major = version
     else:
         raise TypeError(f"Expected an int major version (7), a version "
                         f"tuple (7, 0) or None to use the installed version, "
                         f"got {version}")
+    minor = 0
     if major != 7:
         raise ValueError(f"Unsupported csound major version: {major}. "
                          f"Csound 6 is no longer supported")
@@ -1846,13 +1828,6 @@ def _read_plugindef(filepath: str | Path,
     return plugin
 
 
-def _normalize_path(path: str) -> str:
-    path = os.path.expandvars(path)
-    path = os.path.expanduser(path)
-    path = os.path.abspath(path)
-    return path
-
-
 def _make_install_manifest(plugin: Plugin, assetfiles: list[str] | None = None
                            ) -> dict:
     """
@@ -2147,6 +2122,7 @@ class MainIndex:
             plugins_path: path to the user plugins path, if this is not the default.
         """
         csound_installed: bool = _session.csound_found()
+        t = time.perf_counter()
         if major_version is None:
             major, minor = _session.csound_version_tuple
             major_version = major
@@ -2180,6 +2156,7 @@ class MainIndex:
             # the plugin sources were git-updated, so discard any
             # cached manpage parses from disk
             self.clear_manpage_cache()
+        _debug(f"Main index parsed in {time.perf_counter() - t:.2f}s")
 
     def is_custom(self) -> bool:
         """
@@ -2261,7 +2238,8 @@ class MainIndex:
                             dest: Path | None = None,
                             buildhtml=True,
                             onlyinstalled=False,
-                            splitindex=False
+                            splitindex=False,
+                            minimal=False
                             ) -> Path:
         """
         Build the documentation for the plugins indexed
@@ -2273,6 +2251,8 @@ class MainIndex:
                 is generated
             splitindex: if True, generate one index page per plugin (index-<plugin>.md) and make
                 the general index link to them instead of listing all opcodes
+            minimal: if True, build the html documentation with a minimal mkdocs configuration
+                (default mkdocs theme, nav with only the index page) to reduce build time
 
         Returns:
             the path where the documentation was placed
@@ -2286,7 +2266,8 @@ class MainIndex:
         ===========   ===========================================
         """
         return _generate_documentation(self, dest=dest, buildhtml=buildhtml,
-                                       onlyinstalled=onlyinstalled, splitindex=splitindex)
+                                       onlyinstalled=onlyinstalled, splitindex=splitindex,
+                                       minimal=minimal)
 
     def _parse_plugin(self, pluginname: str) -> Plugin | None:
         pluginsource = self.pluginsources.get(pluginname)
@@ -2353,12 +2334,7 @@ class MainIndex:
         if binary in dlldb:
             path, userinstalled = dlldb[binary]
             return path, userinstalled
-        else:
-            # _debug(f"The binary {binary} could not be found in the installed dlls. Installed dlls:")
-            # if _session.debug:
-            #     for dll, (path, userinstalled) in dlldb.items():
-            #         print(f" - {dll.ljust(28)}: {path} ", file=sys.stderr)
-            return None, False
+        return None, False
 
     def installed_manifests_path(self) -> Path:
         """
@@ -2788,6 +2764,42 @@ class MainIndex:
         # no errors
         return None
 
+    def _select_plugins(self,
+                        installed_only=False,
+                        upgradeable_only=False,
+                        require_binary=False,
+                        platformid: str = '',
+                        csound_version: int = 0,
+                        ) -> list[tuple[Plugin, InstalledPluginInfo | None, Binary | None]]:
+        """
+        Return the plugins which pass the given filters
+
+        Returns:
+            a list of tuples (plugin, installation info or None, matching binary
+            or None), in the order the plugins are defined in the index
+        """
+        if not platformid:
+            platformid = _session.platformid
+        if not csound_version:
+            csound_version = _session.csound_version
+
+        selected = []
+        for plugin in self.plugins.values():
+            if not isinstance(plugin, Plugin):
+                raise TypeError(f"Expected Plugin, got {type(plugin).__name__}")
+            info = self.installed_plugin_info(plugin)
+            installed = info is not None
+            if installed_only and not installed:
+                continue
+            if upgradeable_only and (not info or info.versiontuple == (0, 0, 0) or
+                                     plugin.versiontuple <= info.versiontuple):
+                continue
+            bindef = plugin.find_binary(platformid=platformid, csound_version=csound_version)
+            if require_binary and bindef is None:
+                continue
+            selected.append((plugin, info, bindef))
+        return selected
+
     def list_plugins_as_dict(self, installed=False, all=False) -> dict:
         """
         List plugins as a dict
@@ -2798,16 +2810,8 @@ class MainIndex:
                 for the current platform/csound version
         """
         d = {}
-        for plugin in self.plugins.values():
-            if not isinstance(plugin, Plugin):
-                raise TypeError(f"Expected Plugin, got {type(plugin).__name__}")
-            info = self.installed_plugin_info(plugin)
-            binary = plugin.find_binary()
-            plugininstalled = info is not None
-            if installed and not plugininstalled:
-                continue
-            if not all and binary is None:
-                continue
+        for plugin, info, binary in self._select_plugins(installed_only=installed,
+                                                         require_binary=not all):
             plugdict: dict[str, Any] = {'version': plugin.version}
             if info:
                 plugdict['installed'] = True
@@ -2844,6 +2848,46 @@ class MainIndex:
                 plugins.append(plugin)
         return plugins
 
+    @staticmethod
+    def _format_plugin(plugin: Plugin, info: InstalledPluginInfo | None,
+                       bindef: Binary | None, *, oneline: bool, leftcolwidth: int,
+                       descr_max_width: int, platform: str, csoundversion: int
+                       ) -> tuple[str, list[str]]:
+        """
+        Format one row of the plugin listing
+
+        Returns:
+            a tuple (main line, extra lines)
+        """
+        data = []
+        extra_lines = []
+        if info:
+            if info.versionstr == UNKNOWN_VERSION:
+                data.append(_colorize("manual", 'yellow'))
+            else:
+                if oneline:
+                    data.append(_colorize(info.versionstr, 'green'))
+                else:
+                    data.append(_colorize(f"installed: {info.versionstr}", 'green'))
+            if not info.installed_in_system_folder and not oneline:
+                extra_lines.append(_colorize(f"Path: {info.dllpath}", 'faint'))
+        status = "[" + ", ".join(data) + "]" if data else ""
+        descr = plugin.short_description
+        if not bindef:
+            available_binaries = ', '.join(plugin.available_binaries())
+            extra_lines.append(_colorize(f"-- No binaries for {platform}/{csoundversion}", 'yellow'))
+            extra_lines.append(_colorize(f"   Available binaries: {available_binaries}", 'yellow'))
+        if oneline and len(descr) > descr_max_width:
+            descr = descr[:descr_max_width] + "…"
+        descr = _colorize(descr, 'faint')
+        installed = info is not None
+        symbol = _colorize("*", 'green') if installed else _colorize("-", 'faint')
+        namestyle = '*cyan*' if installed else 'bold'
+        version = f" /{plugin.version}"
+        padding = " " * max(0, leftcolwidth - len(plugin.name) - len(version))
+        namecol = f"{_colorize(plugin.name, namestyle)}{version}{padding}"
+        return f"{symbol} {namecol} | {descr} {status}", extra_lines
+
     def list_plugins(self, installed=False, nameonly=False, leftcolwidth=20,
                      oneline=False, upgradeable=False, header=True, available=True
                      ) -> bool:
@@ -2862,10 +2906,8 @@ class MainIndex:
         """
         width, height = _termsize()
         descr_max_width = width - 36
-
         if upgradeable:
             installed = True
-
         platform = _session.platformid
         csoundversion = _session.csound_version
 
@@ -2873,58 +2915,21 @@ class MainIndex:
             print(f"Csound Version: {csoundversion}")
             print()
 
-        for plugin in self.plugins.values():
-            data = []
-            info = self.installed_plugin_info(plugin)
-            plugininstalled = info is not None
-
-            if not plugininstalled and installed:
-                continue
-
-            if upgradeable and (not info or info.versiontuple == (0, 0, 0) or
-                                plugin.versiontuple <= info.versiontuple):
-                continue
-
-            bindef = plugin.find_binary()
-            if available and bindef is None:
-                continue
-
+        for plugin, info, bindef in self._select_plugins(
+                installed_only=installed,
+                upgradeable_only=upgradeable,
+                require_binary=available,
+                platformid=platform,
+                csound_version=csoundversion):
             if nameonly:
                 print(plugin.name)
                 continue
-
-            extra_lines = []
-            if info:
-                if info.versionstr == UNKNOWN_VERSION:
-                    data.append(_colorize("manual", 'yellow'))
-                else:
-                    if oneline:
-                        data.append(_colorize(info.versionstr, 'green'))
-                    else:
-                        data.append(_colorize(f"installed: {info.versionstr}", 'green'))
-                if not info.installed_in_system_folder and not oneline:
-                    extra_lines.append(_colorize(f"Path: {info.dllpath}", 'faint'))
-            if data:
-                status = "[" + ", ".join(data) + "]"
-            else:
-                status = ""
-            descr = plugin.short_description
-            if not bindef:
-                available = ', '.join(plugin.available_binaries())
-                extra_lines.append(_colorize(f"-- No binaries for {platform}/{csoundversion}", 'yellow'))
-                extra_lines.append(_colorize(f"   Available binaries: {available}", 'yellow'))
-            if oneline and len(descr) > descr_max_width:
-                descr = descr[:descr_max_width] + "…"
-            descr = _colorize(descr, 'faint')
-            symbol = _colorize("*", 'green') if plugininstalled else _colorize("-", 'faint')
-            namestyle = '*cyan*' if plugininstalled else 'bold'
-            version = f" /{plugin.version}"
-            padding = " " * max(0, leftcolwidth - len(plugin.name) - len(version))
-            namecol = f"{_colorize(plugin.name, namestyle)}{version}{padding}"
-            print(f"{symbol} {namecol} | {descr} {status}")
-            if extra_lines:
-                for line in extra_lines:
-                    print(" " * leftcolwidth + "   |   ", line)
+            line, extra_lines = self._format_plugin(
+                plugin, info, bindef, oneline=oneline, leftcolwidth=leftcolwidth,
+                descr_max_width=descr_max_width, platform=platform, csoundversion=csoundversion)
+            print(line)
+            for extra in extra_lines:
+                print(" " * leftcolwidth + "   |   ", extra)
         print()
         return True
 
@@ -2959,7 +2964,6 @@ class MainIndex:
             print(c('Description:', 'bold'))
             for line in textwrap.wrap(plugdef.long_description, 72):
                 print(" " * 3, line)
-            # print(textwrap.wrapindent("     ", plugdef.long_description))
         print(c('Opcodes:', 'bold'))
         opcstrs = textwrap.wrap(", ".join(c(opcode, 'green') for opcode in plugdef.opcodes), 72)
         for s in opcstrs:
@@ -3152,7 +3156,9 @@ def _is_package_installed(pkg: str) -> bool:
 
 def _call_mkdocs(folder: Path, *args: str) -> None:
     _debug(f"Rendering docs via mkdocs in {folder}")
+    t = time.perf_counter()
     ret = subprocess.call([sys.executable, "-m", "mkdocs"] + list(args), cwd=str(folder))
+    _debug(f"mkdocs {' '.join(args)} took {time.perf_counter() - t:.2f}s")
     if ret != 0:
         raise RuntimeError(f"mkdocs {' '.join(args)} failed with exit code {ret}")
 
@@ -3161,12 +3167,65 @@ def _is_mkdocs_installed() -> bool:
     return _is_package_installed("mkdocs") or shutil.which("mkdocs") is not None
 
 
+_MINIMAL_MKDOCS_CSS = """\
+/* The shared syntax-highlighting.css sets a bright blue body background
+   (intended for the readthedocs theme, which paints its content area on top
+   of it). With the default mkdocs theme this makes links unreadable, so
+   restore a light background. This file is loaded after the theme's own
+   stylesheet and after syntax-highlighting.css.
+ */
+body {
+    background: #ffffff;
+    color: #333333;
+}
+"""
+
+
+def _mkdocs_config() -> str:
+    """
+    Return the default mkdocs configuration shipped with risset
+    """
+    resource = importlib.resources.files("risset") / "data" / "mkdocs.yml"
+    if not resource.is_file():
+        raise IOError(f"mkdocs configuration not found in the risset package: {resource}")
+    return resource.read_text(encoding="utf-8")
+
+
+def _minimal_mkdocs_config() -> str:
+    """
+    Return a minimal mkdocs configuration used by `risset makedocs --minimal`
+
+    It uses the default mkdocs theme and a nav with only the index page, which
+    avoids the expensive rendering of the full navigation tree into every
+    page, while still building all opcode pages (they remain reachable through
+    the links in the index). A small extra stylesheet fixes the body background
+    set by syntax-highlighting.css, which is not suited to this theme.
+    """
+    return textwrap.dedent("""\
+        site_name: Csound Plugins (risset)
+        theme:
+          name: mkdocs
+        extra_css:
+          - css/syntax-highlighting.css
+          - css/minimal.css
+        markdown_extensions:
+          - codehilite:
+              guess_lang: false
+              use_pygments: true
+          - admonition
+        use_directory_urls: false
+        nav:
+          - Home: index.md
+        """)
+
+
 def _generate_documentation(index: MainIndex,
                             dest: Path | None = None,
                             buildhtml=True,
                             onlyinstalled=False,
                             opcodesxml: Path | None = None,
-                            splitindex=False
+                            splitindex=False,
+                            minimal=False
                             ) -> Path:
     """
     Generate documentation for the plugins
@@ -3180,34 +3239,61 @@ def _generate_documentation(index: MainIndex,
             description and saves it at the given path
         splitindex: if True, generate one index page per plugin (index-<plugin>.md) and make
             the general index link to them instead of listing all opcodes
+        minimal: if True, build the html documentation with a minimal mkdocs configuration
+            (default mkdocs theme, nav with only the index page) to reduce build time
 
     Raises RuntimeExce
     """
     if dest is None:
         dest = RISSET_GENERATED_DOCS
+    t = time.perf_counter()
     _compile_docs(index=index, dest=dest / "docs", makeindex=True,
                   onlyinstalled=onlyinstalled, splitindex=splitindex)
+    _debug(f"Documentation compiled in {time.perf_counter() - t:.2f}s")
 
     if opcodesxml:
+        t = time.perf_counter()
         xmlstr = index.generate_opcodes_xml()
         Path(opcodesxml).write_text(xmlstr, encoding="utf-8")
+        _debug(f"opcodes.xml generated in {time.perf_counter() - t:.2f}s")
 
     if buildhtml:
         if not _is_mkdocs_installed():
             raise RuntimeError("mkdocs is needed to build the html documentation. Install it via 'pip install mkdocs'")
 
-        mkdocsconfig = RISSET_DATAREPO_LOCALPATH / "assets" / "mkdocs.yml"
-        if not mkdocsconfig.exists():
-            raise IOError(f"Did not find mkdocs configuration file. Searched: {mkdocsconfig}")
-        shutil.copy(mkdocsconfig, dest)
-        stylesheet = RISSET_DATAREPO_LOCALPATH / "assets" / "syntax-highlighting.css"
-        if stylesheet.exists():
-            cssdir = dest / "css"
+        if minimal:
+            cssdir = dest / "docs" / "css"
             cssdir.mkdir(parents=True, exist_ok=True)
-            shutil.copy(stylesheet, cssdir)
+            (cssdir / "minimal.css").write_text(_MINIMAL_MKDOCS_CSS, encoding="utf-8")
+            (dest / "mkdocs.yml").write_text(_minimal_mkdocs_config(), encoding="utf-8")
+        else:
+            (dest / "mkdocs.yml").write_text(_mkdocs_config(), encoding="utf-8")
         _call_mkdocs(dest, "build")
 
     return dest
+
+
+_DOCS_CSS_OVERRIDES = """\
+/* Added by risset: do not underline links in the generated documentation.
+   This file is loaded by every generated site, independently of the theme. */
+a,
+a:hover,
+a:focus,
+a:active,
+a:visited {
+    text-decoration: none !important;
+}
+"""
+
+
+def _syntax_highlighting_css() -> str:
+    """
+    Return the syntax highlighting stylesheet shipped with risset
+    """
+    resource = importlib.resources.files("risset") / "data" / "syntax-highlighting.css"
+    if not resource.is_file():
+        raise IOError(f"syntax highlighting css not found in the risset package: {resource}")
+    return resource.read_text(encoding="utf-8")
 
 
 def _compile_docs(index: MainIndex, dest: Path, makeindex=True,
@@ -3234,11 +3320,9 @@ def _compile_docs(index: MainIndex, dest: Path, makeindex=True,
     for folder in [dest, css_folder, opcodes_folder, opcodes_assets_folder]:
         folder.mkdir(exist_ok=True, parents=True)
 
-    # copy .css file
-    syntaxhighlightingcss = RISSET_DATAREPO_LOCALPATH / "assets" / "syntax-highlighting.css"
-    if not syntaxhighlightingcss.exists():
-        raise OSError(f"Did not find syntax highlighting css: {syntaxhighlightingcss}")
-    shutil.copy(syntaxhighlightingcss, css_folder)
+    # copy the stylesheet, adding the no-underline overrides
+    cssfile = css_folder / "syntax-highlighting.css"
+    cssfile.write_text(_syntax_highlighting_css() + "\n" + _DOCS_CSS_OVERRIDES, encoding="utf-8")
 
     for plugin in index.plugins.values():
         if onlyinstalled and not index.is_plugin_installed(plugin):
@@ -3333,19 +3417,17 @@ def _is_syntax_content_line(line: str) -> bool:
     return not s.startswith("MYFLT")
 
 
-def _manpage_parse(manpage: Path, opcode: str) -> ManPage | None:
-    if not manpage:
-        _errormsg(f"Opcode {opcode} has no manpage")
-        return None
+def _manpage_syntax(lines: list[str], opcode: str) -> tuple[list[str], str, bool]:
+    """
+    Parse the syntax block of a manpage
 
-    text = open(manpage).read()
-    lines = text.splitlines()
-    abstract = ''
-    syntaxlines = []
+    Returns:
+        a tuple (syntax lines, syntax error message, whether the "opcode" is
+        a GEN routine)
+    """
+    syntaxlines: list[str] = []
     insyntax = False
     had_syntax_content = False
-    syntax_error = ''
-    is_gen = False
     for line in lines:
         if not insyntax:
             if _MANPAGE_SYNTAX_TAG_RE.search(line):
@@ -3354,10 +3436,11 @@ def _manpage_parse(manpage: Path, opcode: str) -> ManPage | None:
         if re.search(r"^\s*[#!;/]", line):
             break
         if _is_syntax_line(line, opcode):
-            syntax = line.strip().split(";", maxsplit=1)[0].strip()
-            syntaxlines.append(syntax)
+            syntaxlines.append(line.strip().split(";", maxsplit=1)[0].strip())
         elif _is_syntax_content_line(line):
             had_syntax_content = True
+
+    syntax_error = ''
     if insyntax and had_syntax_content:
         opc_re = r"(?<![A-Za-z0-9_])" + re.escape(opcode) + r"(?![A-Za-z0-9_])"
         if not any(re.search(opc_re, syntax) for syntax in syntaxlines):
@@ -3365,13 +3448,22 @@ def _manpage_parse(manpage: Path, opcode: str) -> ManPage | None:
             # missing from it (e.g. `dict_del ...` in the manpage of dict_delk)
             syntax_error = f"Opcode {opcode} does not appear in the syntax line of its manpage"
             syntaxlines = []
-    if syntaxlines:
-        # A GEN function-table statement, e.g. `f1 0 4096 "lorenz" 0 30 ...`,
-        # identifies the "opcode" as a GEN routine rather than an opcode
-        is_gen = any(re.match(r"^f\d+\b", syntax) for syntax in syntaxlines)
 
-    if "# Abstract" in text:
-        # the abstract would be all the text between # Abstract and the next #tag
+    # A GEN function-table statement, e.g. `f1 0 4096 "lorenz" 0 30 ...`,
+    # identifies the "opcode" as a GEN routine rather than an opcode
+    is_gen = any(re.match(r"^f\d+\b", syntax) for syntax in syntaxlines)
+    return syntaxlines, syntax_error, is_gen
+
+
+def _manpage_abstract(lines: list[str], opcode: str, manpage: Path) -> str:
+    """
+    Extract the abstract of a manpage
+
+    The abstract is the first non-empty line after the ``# Abstract`` tag. If
+    the manpage has no such tag, it is the text between the title and the next
+    tag.
+    """
+    if any("# Abstract" in line for line in lines):
         it = iter(lines)
         for line in it:
             if "# Abstract" in line:
@@ -3380,28 +3472,29 @@ def _manpage_parse(manpage: Path, opcode: str) -> ManPage | None:
             line = line.strip()
             if not line:
                 continue
-            abstract = line if not line.startswith("#") else ""
-            break
-        else:
-            _debug(f"No abstract in manpage file {manpage}")
-    else:
-        # no Abstract tag, so abstract is the text between the title and the text tag
-        _debug(f"get_abstract: manpage for opcode {opcode} has no # Abstract tag")
-        it = iter(lines)
-        for line in it:
-            line = line.strip()
-            if line:
-                if line.startswith("#") and line.split()[-1] == opcode:
-                    break
-                else:
-                    raise ParseError(f"Expected title, got {line}")
-        for line in it:
-            line = line.strip()
-            if line:
-                abstract = line if not line.startswith("#") else ""
-                break
+            return line if not line.startswith("#") else ""
+        _debug(f"No abstract in manpage file {manpage}")
+        return ''
 
-    example = ''
+    _debug(f"get_abstract: manpage for opcode {opcode} has no # Abstract tag")
+    it = iter(lines)
+    for line in it:
+        line = line.strip()
+        if line:
+            if line.startswith("#") and line.split()[-1] == opcode:
+                break
+            raise ParseError(f"Expected title, got {line}")
+    for line in it:
+        line = line.strip()
+        if line:
+            return line if not line.startswith("#") else ""
+    return ''
+
+
+def _manpage_example(lines: list[str]) -> str:
+    """
+    Return the first non-empty line of the examples section of a manpage
+    """
     inexample = False
     for line in lines:
         if not inexample:
@@ -3413,13 +3506,19 @@ def _manpage_parse(manpage: Path, opcode: str) -> ManPage | None:
         s = line.strip()
         if not s or s.startswith("```"):
             continue
-        example = s
-        break
+        return s
+    return ''
+
+
+def _manpage_parse(manpage: Path, opcode: str) -> ManPage:
+    lines = manpage.read_text(encoding="utf-8").splitlines()
+    syntaxes, syntax_error, is_gen = _manpage_syntax(lines, opcode)
+    abstract = _manpage_abstract(lines, opcode, manpage)
+    example = _manpage_example(lines)
     if not example:
         _debug(f"No example in manpage file {manpage}")
-
-    return ManPage(syntaxes=syntaxlines, abstract=abstract, syntax_error=syntax_error, is_gen=is_gen,
-                   example=example)
+    return ManPage(syntaxes=syntaxes, abstract=abstract, syntax_error=syntax_error,
+                   is_gen=is_gen, example=example)
 
 
 def _manpage_csd_example(manpage: Path) -> str | None:
@@ -3472,18 +3571,46 @@ def _docs_plugin_content(plugin: Plugin) -> tuple[str, str, list[tuple[str, str]
     return short_description, plugin.long_description, opcodes
 
 
-def _docs_plugin_body(short_description: str, long_description: str,
-                      opcodes: list[tuple[str, str]]) -> list[str]:
+_DOCS_INDEX_MAX_OPCODES = 20
+
+
+def _docs_opcode_summary(opcodes: list[tuple[str, str]],
+                         limit: int = _DOCS_INDEX_MAX_OPCODES) -> str:
     """
-    Return the markdown lines describing a plugin: its short and long
-    descriptions followed by a comma-separated list of its opcodes
+    Return a comma-separated list of opcode names, truncated after `limit`
+    items with an ellipsis
     """
-    lines = [short_description + '\n']
+    names = [opcode for opcode, _ in opcodes]
+    if len(names) > limit:
+        return ", ".join(names[:limit]) + ", ..."
+    return ", ".join(names)
+
+
+def _docs_table_cell(text: str) -> str:
+    """Escape the characters which would break a markdown table cell"""
+    return text.replace("|", "\\|")
+
+
+def _docs_generate_plugin_index(plugin: Plugin, long_description: str,
+                                opcodes: list[tuple[str, str]], outfile: Path) -> None:
+    """
+    Generate the index page for a single plugin (`index-<plugin>.md`)
+    """
+    author = plugin.author
+    if plugin.email:
+        author = f"{author} ({plugin.email})" if author else plugin.email
+    lines = [f"# {plugin.name}\n", f"Author: {author}\n"]
+    if plugin.url:
+        lines.append(f"URL: {plugin.url}\n")
     if long_description:
-        lines.append(long_description + '\n')
+        lines.append(long_description + "\n")
     if opcodes:
-        lines.append(", ".join(f"[{opcode}](opcodes/{opcode}.md)" for opcode, _ in opcodes) + '\n')
-    return lines
+        lines.append("| Opcode | Description |")
+        lines.append("| ------ | ----------- |")
+        lines.extend(f"| [{opcode}](opcodes/{opcode}.md) | {_docs_table_cell(abstract)} |"
+                     for opcode, abstract in opcodes)
+    with open(outfile, "w", encoding="utf-8") as f:
+        f.write("\n".join(lines))
 
 
 def _docs_generate_index(index: MainIndex, outfile: Path, splitindex=False) -> None:
@@ -3493,8 +3620,8 @@ def _docs_generate_index(index: MainIndex, outfile: Path, splitindex=False) -> N
     If `splitindex` is True, a per-plugin index page (`index-<plugin>.md`) is
     written next to `outfile`. In that case the general index starts with a
     list of links to the plugin sections, and each plugin section has a heading
-    linking to the plugin's own index page, followed by the plugin's
-    descriptions and a comma-separated list of its opcodes.
+    linking to the plugin's own index page, followed by the plugin's author, its
+    long description and a truncated comma-separated list of its opcodes.
 
     Arguments:
         index: the main index
@@ -3505,21 +3632,24 @@ def _docs_generate_index(index: MainIndex, outfile: Path, splitindex=False) -> N
     _ = lines.append
     _("# Plugins\n")
     plugins = sorted(index.plugins.values(), key=lambda plugin: plugin.name)
+    contents = [(plugin, *_docs_plugin_content(plugin)) for plugin in plugins]
     if splitindex:
-        for plugin in plugins:
-            _(f"* [{plugin.name}](#{plugin.name})")
+        for plugin, short_description, _long_description, _opcodes in contents:
+            _(f"* [{plugin.name}](#{plugin.name}): {short_description}")
         _("")
-    for plugin in plugins:
-        short_description, long_description, opcodes = _docs_plugin_content(plugin)
+    for i, (plugin, short_description, long_description, opcodes) in enumerate(contents):
         if splitindex:
+            if i > 0:
+                _("---\n")
             _(f"## [{plugin.name}](index-{plugin.name}.md)\n")
-            pluginlines = [f"# [{plugin.name}](index.md)\n"]
-            pluginlines.extend(_docs_plugin_body(short_description, long_description, opcodes))
+            _(f"Author: {plugin.author}\n")
+            if long_description:
+                _(long_description + "\n")
+            if opcodes:
+                _(_docs_opcode_summary(opcodes) + "\n")
             pluginindex = outfile.parent / f"index-{plugin.name}.md"
             _debug(f"Writing plugin index to {pluginindex}")
-            with open(pluginindex, "w", encoding="utf-8") as f:
-                f.write("\n".join(pluginlines))
-            lines.extend(_docs_plugin_body(short_description, long_description, opcodes))
+            _docs_generate_plugin_index(plugin, long_description, opcodes, pluginindex)
         else:
             _(f"## {plugin.name}\n")
             _(short_description + '\n')
@@ -3675,10 +3805,7 @@ def cmd_man(idx: MainIndex, args) -> str:
     if args.example and args.path:
         return "man: --example cannot be combined with --path"
     opcodes: list[Opcode] = []
-    if args.html and not args.markdown:
-        fmt = "html"
-    else:
-        fmt = "markdown"
+    fmt = "html" if args.html else "markdown"
     for pattern in args.opcode:
         opcodes.extend(opcode for opcode in idx.defined_opcodes()
                        if fnmatch.fnmatch(opcode.name, pattern))
@@ -3783,12 +3910,6 @@ def cmd_csound_install(args) -> str:
     else:
         _info(f"Csound {major}.{minor} installed successfully")
     return ''
-
-
-def update_self():
-    """Upgrade risset itself"""
-    _info("Updating risset")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "risset", "--upgrade"])
 
 
 def cmd_list_installed_opcodes(plugins_index: MainIndex, args) -> str:
@@ -3977,16 +4098,21 @@ def cmd_makedocs(idx: MainIndex, args) -> str:
         --onlyinstalled: if True, only generate documentation for installed opcodes
         --split-index: if True, generate one index page per plugin and make the general index
             link to it
+        --minimal: if True, use a minimal mkdocs configuration (default mkdocs theme, minimal
+            navigation) to reduce build time
         --outfolder: if given the documentation is placed in this folder. Otherwise, it is
             placed in RISSET_GENERATED_DOCS
     """
     outfolder = args.outfolder or RISSET_GENERATED_DOCS
 
+    t = time.perf_counter()
     try:
         _generate_documentation(idx, dest=Path(outfolder), buildhtml=True, onlyinstalled=args.onlyinstalled,
-                                opcodesxml=RISSET_OPCODESXML, splitindex=args.split_index)
+                                opcodesxml=RISSET_OPCODESXML, splitindex=args.split_index,
+                                minimal=args.minimal)
     except Exception as e:
         return str(e)
+    _debug(f"makedocs total took {time.perf_counter() - t:.2f}s")
 
     _info(f"Documentation generated in {outfolder}")
     _info(f"Saved opcodes.xml to {RISSET_OPCODESXML}")
@@ -4152,6 +4278,78 @@ def _validate_manpages(root: dict, infile: str) -> str:
     return '; '.join(allerrors) if allerrors else ''
 
 
+def _check_manifest_key(d: dict, key: str, valuetype: type | tuple[type, ...] = str,
+                        validator: Callable[[Any], str | None] | None = None) -> str:
+    """
+    Check that a manifest dict has a key of the expected type
+
+    Returns:
+        an empty string if the key is valid, an error message otherwise
+    """
+    if key not in d:
+        return f"Key '{key}' not found"
+    value = d[key]
+    if not isinstance(value, valuetype):
+        return f"Expected a value of type {valuetype}, got {value}"
+    if validator:
+        errormsg = validator(value)
+        if errormsg:
+            return errormsg
+    return ''
+
+
+def _validate_version(version: str) -> str | None:
+    parts = version.split(".")
+    if not 1 <= len(parts) <= 3:
+        return f"Invalid version: {version}"
+    if not all(part.isdecimal() for part in parts):
+        return f"Version parts must be integers, got {version}"
+    return None
+
+
+def _validate_platform(platform: str) -> str | None:
+    if _normalize_platform(platform) not in _supported_platforms:
+        return f"Invalid platform '{platform}', expected one of {_supported_platforms}"
+    return None
+
+
+def _validate_opcodes(opcodes: list) -> str | None:
+    if not all(isinstance(opcode, str) for opcode in opcodes):
+        return 'Invalid opcode list'
+    return None
+
+
+def _validate_binary(binary) -> str | None:
+    if not isinstance(binary, dict):
+        return f"Invalid binary definition, expected a dict, got a {binary}"
+    if errormsg := _check_manifest_key(binary, "platform", validator=_validate_platform):
+        return f"Invalid binary definition: {errormsg}"
+    if errormsg := _check_manifest_key(binary, 'url'):
+        return f"Invalid binary definition: {errormsg}"
+    url = binary['url']
+    assert isinstance(url, str)
+    if url.endswith('.zip') and _check_manifest_key(binary, 'extractpath'):
+        return f"The binary url is a zip file, an `extractpath` key is needed ({url=})"
+    if errormsg := _check_manifest_key(binary, "csound_version"):
+        return f"Invalid binary definition: {errormsg}"
+    versionrangestr = binary['csound_version']
+    try:
+        versionrange = _parse_version(versionrangestr)
+    except ParseError as e:
+        return f"Invalid version in 'csound_version': {versionrangestr}, error: {e}"
+    if not versionrange.supports_csound7():
+        return (f"Invalid version in 'csound_version': {versionrangestr}. "
+                f"Csound 6 is no longer supported")
+    return None
+
+
+def _validate_binaries(binaries: list) -> str | None:
+    for binary in binaries:
+        if errormsg := _validate_binary(binary):
+            return errormsg
+    return None
+
+
 def validate_definition(infile: str) -> str:
     """
     Validate a risset.json definition
@@ -4168,71 +4366,19 @@ def validate_definition(infile: str) -> str:
     if not os.path.exists(infile):
         return f"validate: file {infile} not found"
     try:
-        jsonstr = open(infile).read()
-        root = json.loads(jsonstr)
+        root = json.loads(Path(infile).read_text(encoding="utf-8"))
     except json.JSONDecodeError as e:
         return f"validate: Error decoding json file '{infile}': {e}"
 
-    def check(d: dict, key: str, valuetype: type | tuple[type] = str, options=None, validator: Callable[[Any], str | None] = None) -> str:
-        if key not in d:
-            return f"Key '{key}' not found"
-        value = d[key]
-        if not isinstance(value, valuetype):
-            return f"Expected a value of type {valuetype}, got {value}"
-        if options and value not in options:
-            return f"Expected one of {options}, got {value}"
-        if validator:
-            errormsg = validator(value)
-            if errormsg:
-                return errormsg
-        return ''
-
-    def validate_version(s):
-        parts = s.split(".")
-        if not 1 <= len(parts) <= 3:
-            return f"Invalid version: {s}"
-        if not all(part.isdecimal() for part in parts):
-            return f"Version parts must be integers, got {s}"
-
-    def validate_platform(s):
-        if _normalize_platform(s) not in _supported_platforms:
-            return f"Invalid platform '{s}', expected one of {_supported_platforms}"
-
-    def validate_bins(binaries):
-        for binary in binaries:
-            if not isinstance(binary, dict):
-                return f"Invalid binary definition, expected a dict, got a {binary}"
-            if errormsg := check(binary, "platform", validator=validate_platform):
-                return f"Invalid binary definition: {errormsg}"
-            if errormsg := check(binary, 'url'):
-                return f"Invalid binary definition: {errormsg}"
-            else:
-                url = binary['url']
-                assert isinstance(url, str)
-                if url.endswith('.zip'):
-                    if errormsg := check(binary, 'extractpath'):
-                        return f"The binary url is a zip file, an `extractpath` key is needed ({url=})"
-            if errormsg := check(binary, "csound_version"):
-                return f"Invalid binary definition: {errormsg}"
-            else:
-                versionrangestr = binary['csound_version']
-                try:
-                    versionrange = _parse_version(versionrangestr)
-                except ParseError as e:
-                    return f"Invalid version in 'csound_version': {versionrangestr}, error: {e}"
-                if not versionrange.supports_csound7():
-                    return (f"Invalid version in 'csound_version': {versionrangestr}. "
-                            f"Csound 6 is no longer supported")
-
-
-    errors = []
-    errors.append(check(root, "name", valuetype=str))
-    errors.append(check(root, "version", valuetype=str, validator=validate_version))
-    errors.append(check(root, "opcodes", valuetype=list, validator=lambda opcodes: '' if isinstance(opcodes, list) and all(isinstance(opc, str) for opc in opcodes) else 'Invalid opcode list'))  # noqa: E741
-    errors.append(check(root, "short_description"))
+    errors = [
+        _check_manifest_key(root, "name"),
+        _check_manifest_key(root, "version", validator=_validate_version),
+        _check_manifest_key(root, "opcodes", list, validator=_validate_opcodes),
+    ]
     for key in ('short_description', 'author', 'email', 'license', 'repository'):
-        errors.append(check(root, key))
-    errors.append(check(root, "binaries", valuetype=list, validator=validate_bins))
+        errors.append(_check_manifest_key(root, key))
+    errors.append(_check_manifest_key(root, "binaries", list, validator=_validate_binaries))
+
     allerrors = [f"Error in {infile}: {error}" for error in errors if error]
     if allerrors:
         return '; '.join(allerrors)
@@ -4246,11 +4392,6 @@ def cmd_validate(idx: MainIndex, args) -> str:
 
 def _running_from_terminal() -> bool:
     return sys.stdin.isatty()
-
-
-def _print_file(path: Path) -> None:
-    text = open(str(path)).read()
-    print(text)
 
 
 def _pygments_style(style: str) -> str:
@@ -4271,10 +4412,8 @@ def _show_markdown_file(path: Path, style='dark') -> None:
     from pygments import highlight
     from pygments.formatters import TerminalTrueColorFormatter
     from pygments.lexers import MarkdownLexer
-    # from pygments.formatters import TerminalFormatter
     code = Path(path).read_text(encoding="utf-8")
     print(highlight(code, MarkdownLexer(), TerminalTrueColorFormatter(style=_pygments_style(style))))
-    # print(highlight(code, MarkdownLexer(), TerminalFormatter()))
 
 
 def _print_csd_example(code: str, style='dark') -> None:
@@ -4367,6 +4506,9 @@ def main():
     makedocs_cmd.add_argument("--split-index", dest="split_index", action="store_true",
                               help="Generate one index page per plugin (index-<plugin>.md) and link to it "
                                    "from the general index")
+    makedocs_cmd.add_argument("--minimal", action="store_true",
+                              help="Build the html docs with a minimal mkdocs configuration (default mkdocs "
+                                   "theme and only the index in the navigation) to reduce build time")
     makedocs_cmd.add_argument("-o", "--outfolder", help="Destination folder to place the documentation",
                               default='')
     makedocs_cmd.set_defaults(func=cmd_makedocs)

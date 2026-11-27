@@ -33,7 +33,7 @@ _risset() {
     local list_opts="--json --all --nameonly --installed --upgradeable --noheader -o --outfile -1 --oneline"
     local install_opts="--force"
     local show_opts="--full"
-    local makedocs_opts="--onlyinstalled --split-index -o --outfolder"
+    local makedocs_opts="--onlyinstalled --split-index --minimal -o --outfolder"
     local man_opts="-p --path -s --simplepath -m --markdown --html --example -e --external --theme"
     local listopcodes_opts="--all -l --long"
     local resetcache_opts="--full"

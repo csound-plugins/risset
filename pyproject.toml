@@ -34,7 +34,7 @@ risset = "risset:main"
 packages = ["risset"]
 
 [tool.setuptools.package-data]
-risset = ["data/completions/*"]
+risset = ["data/completions/*", "data/mkdocs.yml", "data/syntax-highlighting.css"]
 
 [tool.setuptools_scm]
 fallback_version = "0.0.0"

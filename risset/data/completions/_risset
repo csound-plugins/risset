@@ -160,6 +160,7 @@ _risset() {
                     _arguments \
                         '--onlyinstalled[Build docs only for installed plugins]' \
                         '--split-index[Generate one index page per plugin]' \
+                        '--minimal[Use a minimal mkdocs config to build faster]' \
                         '(-o --outfolder)'{-o,--outfolder}'[Destination folder to place the documentation]:folder:_files -/'
                     ;;
                 man)

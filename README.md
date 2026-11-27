@@ -320,16 +320,25 @@ risset man [options] [<opcode> ...]
 Build documentation for plugin opcodes (requires **mkdocs**):
 
 ```text
-risset makedocs [--onlyinstalled] [--split-index] [-o DIRECTORY]
+risset makedocs [--onlyinstalled] [--split-index] [--minimal] [-o DIRECTORY]
 ```
 
 * `--onlyinstalled`: Build documentation only for installed plugins.
 * `--split-index`: Generate one index page per plugin (`index-<plugin>.md`).
-  The general `index.md` then starts with a list of links to the plugin
-  sections, and each plugin section has a heading linking to the plugin's own
-  index page, followed by the plugin's short and long descriptions and a
-  comma-separated list of its opcodes.
+  The general `index.md` then starts with a bullet list of plugins, each with
+  its abstract and a link to the plugin's section. Each plugin section has a
+  heading linking to the plugin's own index page, followed by the author, the
+  long description and a comma-separated list of its opcodes (at most 20).
+  The plugin's own page contains author/email, url, the long description and a
+  table of its opcodes with their abstracts.
+* `--minimal`: Build the HTML docs with a minimal mkdocs configuration
+  (default mkdocs theme, only the index page in the navigation). This makes
+  the mkdocs build considerably faster, since the full navigation tree is no
+  longer rendered into every page.
 * `-o, --outfolder DIRECTORY`: Write documentation to this directory.
+
+Run `risset --debug makedocs` to print per-phase timings (index parsing, doc
+compilation, `opcodes.xml` generation and the mkdocs build).
 
 ### `info`
 

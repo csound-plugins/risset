@@ -76,6 +76,7 @@ complete -f -c risset -n "__fish_seen_subcommand_from show" -a "(__risset_plugin
 
 complete -f -c risset -n "__fish_seen_subcommand_from makedocs" -l onlyinstalled -d 'Build docs only for installed plugins'
 complete -f -c risset -n "__fish_seen_subcommand_from makedocs" -l split-index -d 'Generate one index page per plugin'
+complete -f -c risset -n "__fish_seen_subcommand_from makedocs" -l minimal -d 'Use a minimal mkdocs config to build faster'
 complete -f -c risset -n "__fish_seen_subcommand_from makedocs" -o o -l outfolder -d 'Destination folder to place the documentation' -r
 
 # --- man ---------------------------------------------------------------------
