@@ -25,6 +25,7 @@ import inspect as _inspect
 import json
 import os
 import platform
+import posixpath
 import re
 import shutil
 import stat
@@ -34,7 +35,7 @@ import textwrap
 import time
 import urllib.parse
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -791,7 +792,8 @@ class Asset:
             raise ValueError("Asset source is empty")
         if _is_url(self.source):
             if _is_git_url(self.source):
-                return _git_local_path(self.source)
+                patterns = _asset_sparse_patterns(self.patterns)
+                return _git_local_path(self.source, sparse_paths=patterns or None)
             else:
                 _debug(f"Downloading url {self.source}")
                 return _download_file(self.source)
@@ -814,6 +816,14 @@ class Asset:
         """
         if not self.source or (not _is_url(self.source) and not os.path.isabs(self.source)):
             raise ValueError(f"Source should be either a url or an absolute path: {self.source}")
+        # If the asset lives in a sparse checkout, make sure the patterns are
+        # checked out before asking whether the source is a directory/file.
+        if not _is_url(self.source):
+            source = Path(self.source)
+            repo = _git_toplevel(source)
+            if repo is not None:
+                base = _relative_to_clone(repo, source) or ''
+                _git_sparse_add(repo, _asset_sparse_patterns(self.patterns, base))
         # self.url is either a git repo or a url pointing to a file
         root = self.local_path()
         if root.is_dir():
@@ -941,7 +951,8 @@ class IndexItem:
     path: str = ''
 
     def manifest_path(self) -> Path:
-        localpath = _git_local_path(self.url)
+        localpath = _git_local_path(self.url,
+                                    sparse_paths=[_manifest_sparse_pattern(self.path)])
         if not localpath.exists():
             raise RuntimeError(f"Cloned repository for {self.name} not found at {localpath}")
         manifest_path = localpath / self.path
@@ -1069,9 +1080,17 @@ class Plugin:
     def resolve_path(self, relpath: Path | str) -> Path:
         """
         Returns the absolute path relative to the manifest path of this plugin
+
+        If the plugin comes from a sparse checkout and the path is not present
+        yet, it is checked out on demand before being returned.
         """
         root = self.local_manifest_path().parent
-        return _resolve_path(relpath, root)
+        path = _resolve_path(relpath, root)
+        if not path.exists() and self.url:
+            rel = _relative_to_clone(self.cloned_path, path)
+            if rel is not None:
+                _git_sparse_add(self.cloned_path, [rel])
+        return path
 
     def resolve_doc_folder(self) -> Path:
         """
@@ -1083,6 +1102,10 @@ class Plugin:
         """
         root = self.local_manifest_path().parent
         doc_folder = _resolve_path(self.doc_folder or "doc", root)
+        if not doc_folder.exists() and self.url:
+            rel = _relative_to_clone(self.cloned_path, doc_folder)
+            if rel is not None:
+                _git_sparse_add(self.cloned_path, [rel + '/'])
         if not doc_folder.exists():
             raise OSError(f"No doc folder found (declared as {doc_folder}")
         return doc_folder
@@ -1370,16 +1393,27 @@ def _ensure_parent_exists(path: Path) -> None:
     parent.mkdir(parents=True, exist_ok=True)
 
 
-def _git_local_path(repo: str, update=False) -> Path:
+def _git_local_path(repo: str, update=False,
+                    sparse_paths: list[str] | tuple[str, ...] | set[str] | None = None) -> Path:
     """
     Query the local path of the given repository, clone if needed
 
     Args:
         repo: the url of the git repository
         update: if not cloned, update the repo
+        sparse_paths: paths/globs (relative to the repository root) which are
+            needed from the repository. When cloning, only these paths are
+            checked out (using a partial, sparse clone). Repositories which
+            already exist as full clones are not converted here.
     """
+    patterns = _normalize_sparse_patterns(sparse_paths) if sparse_paths else []
     if repo in _session.cloned_repos:
-        return _session.cloned_repos[repo]
+        destination = _session.cloned_repos[repo]
+        if patterns:
+            _git_sparse_add(destination, patterns)
+        if update:
+            _git_update(destination)
+        return destination
     if not repo or not _is_git_url(repo):
         raise ValueError(f"Invalid repository name: {repo}")
     _debug(f"Querying local path for repo {repo}")
@@ -1389,15 +1423,18 @@ def _git_local_path(repo: str, update=False) -> Path:
         if not _is_git_repo(destination):
             raise RuntimeError(f"Expected {destination} to be a git repository")
         _session.cloned_repos[repo] = destination
+        if patterns:
+            _git_sparse_add(destination, patterns)
         if update:
             _git_update(destination)
     else:
-        _git_clone_into(repo, destination=destination, depth=1)
+        _git_clone_into(repo, destination=destination, depth=1, sparse_paths=patterns)
         _session.cloned_repos[repo] = destination
     return destination
 
 
-def _git_clone_into(repo: str, destination: Path, depth=1) -> None:
+def _git_clone_into(repo: str, destination: Path, depth=1,
+                    sparse_paths: list[str] | tuple[str, ...] | set[str] | None = None) -> None:
     """
     Clone the given repository to the destination.
 
@@ -1405,6 +1442,8 @@ def _git_clone_into(repo: str, destination: Path, depth=1) -> None:
         repo: the url to the repository
         destination: local path where the repository will be cloned
         depth: if > 0, the depth of the clone.
+        sparse_paths: if given, perform a partial clone and only check out the
+            given paths/globs (relative to the repository root).
     """
     if not isinstance(destination, Path):
         raise TypeError("destination should be a Path")
@@ -1414,13 +1453,43 @@ def _git_clone_into(repo: str, destination: Path, depth=1) -> None:
         raise OSError("Destination path already exists, can't clone git repository")
     gitbin = _get_git_binary()
     _ensure_parent_exists(destination)
+    patterns = _normalize_sparse_patterns(sparse_paths) if sparse_paths else []
     args = [gitbin, "clone"]
+    if patterns:
+        # Avoid downloading blobs until they are actually needed by the
+        # sparse checkout, and leave the working tree empty until the
+        # sparse patterns are configured.
+        args.extend(["--filter=blob:none", "--no-checkout"])
     if depth > 0:
         args.extend(["--depth", str(depth)])
     args.extend([repo, str(destination)])
     ret = _subproc_call(args)
+    if ret != 0 and patterns:
+        # Very old git versions or servers may not support partial clones.
+        # Fall back to a normal shallow clone, keeping the sparse checkout.
+        _debug(f"Partial clone of '{repo}' failed, retrying without --filter")
+        _rm_dir(destination)
+        fallback = [gitbin, "clone", "--no-checkout"]
+        if depth > 0:
+            fallback.extend(["--depth", str(depth)])
+        fallback.extend([repo, str(destination)])
+        ret = _subproc_call(fallback)
     if ret != 0:
         raise RuntimeError(f"git clone of '{repo}' failed with exit code {ret}")
+    if patterns:
+        try:
+            _git_make_sparse(destination, patterns)
+        except (RuntimeError, ValueError) as e:
+            # Git is too old to support sparse checkouts (or the patterns are
+            # invalid). Fall back to a normal full checkout rather than leaving
+            # the repository empty.
+            _errormsg(f"Could not set up a sparse checkout for '{repo}', "
+                      f"using a full clone instead: {e}")
+            _subproc_call([gitbin, "-C", destination.as_posix(), "sparse-checkout", "disable"])
+        ret = _subproc_call([gitbin, "-C", destination.as_posix(), "checkout"])
+        if ret != 0:
+            raise RuntimeError(f"Could not check out sparse paths in '{destination}' "
+                               f"(exit code {ret})")
 
 
 def _git_repo_needs_update(repopath: Path) -> bool:
@@ -1467,6 +1536,221 @@ def _git_update(repopath: Path, depth=0, check_if_needed=False) -> None:
         ret = subprocess.call(args, cwd=str(repopath), stdout=subprocess.PIPE)
     if ret != 0:
         raise RuntimeError(f"git pull in '{repopath}' failed with exit code {ret}")
+
+
+def _git_toplevel(path: str | Path) -> Path | None:
+    """
+    Return the root of the git working tree containing `path`, or None.
+
+    `path` does not need to exist. In that case the closest existing parent is
+    used, which lets us ask for the repository containing a file which has not
+    been checked out yet.
+    """
+    p = Path(path)
+    if not p.is_absolute():
+        p = p.resolve()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    if not p.is_dir():
+        p = p.parent
+    gitbin = shutil.which("git")
+    if gitbin is None:
+        return None
+    try:
+        out = subprocess.check_output(
+            [gitbin, "-C", p.as_posix(), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL).decode("utf-8").strip()
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    return Path(out)
+
+
+def _relative_to_clone(clonepath: Path, path: str | Path) -> str | None:
+    """
+    Return `path` as a posix path relative to `clonepath`, or None if outside.
+    """
+    try:
+        rel = Path(path).resolve().relative_to(Path(clonepath).resolve())
+    except (ValueError, OSError):
+        return None
+    relstr = rel.as_posix()
+    return '' if relstr == '.' else relstr
+
+
+def _sparse_pattern(relpath: str) -> str:
+    """
+    Convert a repository-relative path/glob to a non-cone sparse-checkout
+    pattern. Directories can be marked by a trailing slash.
+    """
+    relpath = relpath.replace("\\", "/").lstrip("/")
+    if not relpath or PurePosixPath(relpath).is_absolute():
+        raise ValueError(f"Invalid sparse checkout path: {relpath!r}")
+    isdir = relpath.endswith("/")
+    parts = [part for part in relpath.split("/") if part not in ('', '.')]
+    if not parts or any(part == '..' for part in parts):
+        raise ValueError(f"Invalid sparse checkout path: {relpath!r}")
+    pattern = "/" + "/".join(parts)
+    if isdir:
+        pattern += "/"
+    return pattern
+
+
+def _normalize_sparse_patterns(patterns: list[str] | tuple[str, ...] | set[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for pattern in patterns:
+        if not pattern:
+            continue
+        normalized = _sparse_pattern(pattern)
+        if normalized not in seen:
+            seen.add(normalized)
+            out.append(normalized)
+    return out
+
+
+def _manifest_sparse_pattern(path: str) -> str:
+    """The sparse pattern needed to check out the manifest pointed by `path`."""
+    path = (path or '').replace("\\", "/").strip("/")
+    if not path:
+        return "risset.json"
+    if path.endswith('.json'):
+        return path
+    return posixpath.join(path, "risset.json")
+
+
+def _asset_sparse_patterns(patterns: list[str], base: str = '') -> list[str]:
+    """
+    Build sparse patterns for asset patterns relative to a repository folder.
+
+    A pattern which does not contain glob characters can refer to either a
+    file or a directory. In that case both forms are requested, since a
+    trailing slash makes the pattern match a directory recursively.
+    """
+    out: list[str] = []
+    base = base.strip('/')
+    for pattern in patterns:
+        if not pattern:
+            continue
+        pattern = pattern.replace("\\", "/")
+        p = PurePosixPath(pattern)
+        if p.is_absolute() or '..' in p.parts:
+            continue
+        full = posixpath.join(base, pattern) if base else pattern
+        out.append(full)
+        if not _is_glob(full) and not full.endswith('/'):
+            out.append(full + '/')
+    if not patterns and base:
+        out.append(base)
+    return out
+
+
+def _plugin_sparse_patterns(plugin: Plugin) -> list[str]:
+    """
+    The paths which risset needs from the repository defining `plugin`.
+
+    This includes the manifest folder's documentation, the complete examples
+    folder (including any media files needed to run the examples) and any
+    assets which are stored inside the same repository.
+    """
+    patterns: list[str] = []
+    manifestfolder = plugin.cloned_path / plugin.manifest_relative_path
+    basedir = _relative_to_clone(plugin.cloned_path, manifestfolder)
+    if basedir is None:
+        return patterns
+
+    docfolder = plugin.doc_folder or "doc"
+    docdir = _relative_to_clone(plugin.cloned_path, manifestfolder / docfolder)
+    if docdir is not None:
+        patterns.append(docdir + '/')
+
+    examplesdir = posixpath.join(basedir, "examples") if basedir else "examples"
+    patterns.append(examplesdir + '/')
+
+    for asset in plugin.assets or []:
+        if _is_url(asset.source):
+            continue
+        assetsource = Path(asset.source)
+        assetdir = _relative_to_clone(plugin.cloned_path, assetsource)
+        if assetdir is None:
+            continue
+        if asset.patterns:
+            patterns.extend(_asset_sparse_patterns(asset.patterns, assetdir))
+        elif assetdir:
+            patterns.append(assetdir)
+    return patterns
+
+
+def _git_is_sparse(repopath: Path) -> bool:
+    gitbin = shutil.which("git")
+    if gitbin is None:
+        return False
+    try:
+        out = subprocess.check_output(
+            [gitbin, "-C", repopath.as_posix(), "config", "--bool", "core.sparseCheckout"],
+            stderr=subprocess.DEVNULL).decode("utf-8").strip()
+    except (subprocess.CalledProcessError, OSError):
+        return False
+    return out == "true"
+
+
+def _git_sparse_add(repopath: Path, patterns: list[str] | tuple[str, ...] | set[str]) -> None:
+    """
+    Add patterns to an already sparse checkout.
+
+    Full clones are left untouched: converting them is done explicitly with
+    `_git_make_sparse` once all needed paths are known.
+    """
+    patterns = _normalize_sparse_patterns(patterns)
+    if not patterns:
+        return
+    top = _git_toplevel(repopath)
+    if top is None or not _git_is_sparse(top):
+        return
+    gitbin = _get_git_binary()
+    _debug(f"Adding sparse checkout paths to {top}: {', '.join(patterns)}")
+    ret = _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout", "add", *patterns])
+    if ret != 0:
+        # Older git versions do not have `sparse-checkout add`; merge the
+        # existing patterns with the new ones and use `set` instead.
+        try:
+            current = subprocess.check_output(
+                [gitbin, "-C", top.as_posix(), "sparse-checkout", "list"],
+                stderr=subprocess.DEVNULL).decode("utf-8").splitlines()
+        except (subprocess.CalledProcessError, OSError):
+            current = []
+        allpatterns = _normalize_sparse_patterns([*current, *patterns])
+        ret = _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout",
+                             "set", *allpatterns])
+    if ret != 0:
+        raise RuntimeError(f"Could not update sparse checkout in '{top}' (exit code {ret})")
+
+
+def _git_make_sparse(repopath: Path, patterns: list[str] | tuple[str, ...] | set[str]) -> None:
+    """
+    Ensure `repopath` is a sparse checkout containing at least `patterns`.
+
+    Existing full clones are converted, which also removes files that are not
+    needed by risset. Then the function is a no-op for future runs.
+    """
+    patterns = _normalize_sparse_patterns(patterns)
+    if not patterns:
+        return
+    top = _git_toplevel(repopath)
+    if top is None:
+        return
+    if _git_is_sparse(top):
+        _git_sparse_add(top, patterns)
+        return
+    gitbin = _get_git_binary()
+    _debug(f"Converting {top} to a sparse checkout: {', '.join(patterns)}")
+    ret = _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout", "init", "--no-cone"])
+    if ret != 0:
+        raise RuntimeError(f"Could not initialize sparse checkout in '{top}' (exit code {ret})")
+    ret = _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout", "set", *patterns])
+    if ret != 0:
+        # Do not leave a full clone half-converted to an empty checkout.
+        _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout", "disable"])
+        raise RuntimeError(f"Could not configure sparse checkout in '{top}' (exit code {ret})")
 
 
 def _version_tuple(versionstr: str) -> tuple[int, int, int]:
@@ -2134,7 +2418,8 @@ class MainIndex:
         self.indexfile = data_repo / "rissetindex.json"
         if not data_repo.exists():
             updateindex = False
-            _git_clone_into(INDEX_GIT_REPOSITORY, data_repo, depth=1)
+            _git_clone_into(INDEX_GIT_REPOSITORY, data_repo, depth=1,
+                            sparse_paths=[_manifest_sparse_pattern('rissetindex.json')])
         else:
             updateindex = update
         assert data_repo.exists()
@@ -2190,7 +2475,7 @@ class MainIndex:
 
         self.version = d.get('version', '')
         plugins: dict[str, Plugin] = d.get('plugins', {})
-        updated: set[Path] = set()
+        manifest_patterns: dict[str, set[str]] = {}
 
         for name, plugindef in plugins.items():
             assert isinstance(name, str)
@@ -2204,14 +2489,19 @@ class MainIndex:
             assert _is_git_url(url), f"url for plugin {name} is not a git repository: {url}"
             path = plugindef.get('path', '')
             pluginsource = IndexItem(name=name, url=url, path=path)
-            pluginpath = _git_local_path(url)
-            assert pluginpath.exists()
-            if updateplugins and pluginpath not in updated:
-                _git_update(pluginpath)
-                updated.add(pluginpath)
-
             self.pluginsources[name] = pluginsource
+            manifest_patterns.setdefault(url, set()).add(_manifest_sparse_pattern(path))
 
+        # Check out the manifests first, so that they can be read without
+        # downloading the rest of the repository.
+        for url, patterns in manifest_patterns.items():
+            pluginpath = _git_local_path(url, update=updateplugins,
+                                         sparse_paths=sorted(patterns))
+            assert pluginpath.exists()
+
+        # The manifest tells us where the documentation and assets are, so the
+        # remaining sparse patterns can only be added afterwards.
+        sparse_patterns = {url: set(patterns) for url, patterns in manifest_patterns.items()}
         if self.pluginsources:
             for name, pluginsource in self.pluginsources.items():
                 try:
@@ -2226,6 +2516,17 @@ class MainIndex:
                     # no binary for csound >= 7 (message logged at debug level)
                     continue
                 self.plugins[name.lower()] = plugin
+                sparse_patterns.setdefault(plugin.url, set()).update(
+                    _plugin_sparse_patterns(plugin))
+
+        # This also converts existing full clones to sparse checkouts. This is
+        # done after all manifests were parsed, since only then do we know all
+        # paths needed from a repository shared by several plugins.
+        for url, patterns in sparse_patterns.items():
+            try:
+                _git_make_sparse(_git_local_path(url), sorted(patterns))
+            except (OSError, RuntimeError, ValueError) as e:
+                _errormsg(f"Could not configure sparse checkout for {url}: {e}")
 
     def update(self):
         """
@@ -2530,8 +2831,7 @@ class MainIndex:
             path = _download_file(bindef.url)
         else:
             # url points to a local file, relative to the manifest
-            manifestpath = plugin.local_manifest_path()
-            path = _resolve_path(bindef.url,  manifestpath.parent)
+            path = plugin.resolve_path(bindef.url)
         _debug(f"get_plugin_dll: resolved path = {str(path)}")
         if not path.exists():
             raise IOError(f"Binary not found. Given path was: {str(path)}")

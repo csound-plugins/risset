@@ -280,6 +280,12 @@ cloned plugin repositories.
 risset resetcache [--full]
 ```
 
+Plugin repositories are cloned as partial, sparse checkouts: risset only
+downloads the manifests, documentation, complete examples folders and assets
+declared by the manifests, instead of the whole repository. Existing full clones
+are converted on the next run; use `risset resetcache --full` to remove and
+re-clone them.
+
 ## Opcode and documentation commands
 
 ### `listopcodes`
