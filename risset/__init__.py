@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
-import importlib.resources
 import sys
 
 if (sys.version_info.major, sys.version_info.minor) < (3, 12):
@@ -11,6 +9,7 @@ if (sys.version_info.major, sys.version_info.minor) < (3, 12):
     sys.exit(1)
 
 if len(sys.argv) >= 2 and (sys.argv[1] == "--version" or sys.argv[1] == "-v"):
+    import importlib.metadata
     try:
         print(importlib.metadata.version("risset"))
     except importlib.metadata.PackageNotFoundError:
@@ -34,7 +33,7 @@ import tempfile
 import textwrap
 import time
 import urllib.parse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING
 
@@ -198,7 +197,8 @@ def _platform_architecture() -> str:
     'x86' (intel, 32bits), 'arm64' (arm 64bits) or 'arm32' (arm 32bits)
     """
     machine = platform.machine().lower()
-    bits, linkage = platform.architecture()
+    # Avoid platform.architecture(), which may spawn a `file` subprocess.
+    bits = "64bit" if sys.maxsize > 2**32 else "32bit"
     if machine in ('arm64', 'aarch64'):
         return 'arm64'
     if machine.startswith(('armv7', 'armv6')) or machine in ('arm', 'arm32'):
@@ -212,7 +212,7 @@ def _platform_architecture() -> str:
             return 'x86_64'
         return 'x86'
 
-    raise RuntimeError(f"** Architecture not supported (machine='{machine}', {bits=}, {linkage=})")
+    raise RuntimeError(f"** Architecture not supported (machine='{machine}', {bits=})")
 
 
 # Patterns used to determine the Csound version from an installation without
@@ -425,6 +425,8 @@ class _Session:
     def __init__(self, debug=False):
         self.downloaded_files: dict[str, Path] = {}
         self.cloned_repos: dict[str, Path] = {}
+        self.git_toplevels: dict[str, Path | None] = {}
+        self.sparse_checkouts: dict[str, set[str] | None] = {}
         try:
             self.platform: str = {
                 'linux': 'linux',
@@ -1045,6 +1047,7 @@ class Plugin:
     long_description: str = ''
     doc_folder: str = 'doc'
     assets: list[Asset] | None = None
+    _resolved_doc_folder: Path | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         if not isinstance(self.binaries, list) or not all(isinstance(b, Binary) for b in self.binaries):
@@ -1101,6 +1104,9 @@ class Plugin:
         besides the manifest
         """
         root = self.local_manifest_path().parent
+        cached = self._resolved_doc_folder
+        if cached is not None and cached.exists():
+            return cached
         doc_folder = _resolve_path(self.doc_folder or "doc", root)
         if not doc_folder.exists() and self.url:
             rel = _relative_to_clone(self.cloned_path, doc_folder)
@@ -1108,6 +1114,7 @@ class Plugin:
                 _git_sparse_add(self.cloned_path, [rel + '/'])
         if not doc_folder.exists():
             raise OSError(f"No doc folder found (declared as {doc_folder}")
+        self._resolved_doc_folder = doc_folder
         return doc_folder
 
     def find_binary(self, platformid='', csound_version: int = 0
@@ -1538,6 +1545,38 @@ def _git_update(repopath: Path, depth=0, check_if_needed=False) -> None:
         raise RuntimeError(f"git pull in '{repopath}' failed with exit code {ret}")
 
 
+def _git_update_many(repopaths: list[Path]) -> None:
+    """
+    Update several independent git repositories concurrently.
+
+    Fetching is network-bound, so updating repositories sequentially makes
+    `risset update` unnecessarily slow. Errors are re-raised in the original
+    order after all updates have finished.
+    """
+    repos = list(dict.fromkeys(repopaths))
+    if not repos:
+        return
+    if len(repos) == 1:
+        _git_update(repos[0])
+        return
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    max_workers = min(len(repos), 8)
+    errors: dict[int, Exception] = {}
+    with ThreadPoolExecutor(max_workers=max_workers) as executor:
+        futures = {
+            executor.submit(_git_update, repo): i
+            for i, repo in enumerate(repos)
+        }
+        for future in as_completed(futures):
+            index = futures[future]
+            try:
+                future.result()
+            except Exception as e:
+                errors[index] = e
+    if errors:
+        raise errors[min(errors)]
+
+
 def _git_toplevel(path: str | Path) -> Path | None:
     """
     Return the root of the git working tree containing `path`, or None.
@@ -1549,20 +1588,43 @@ def _git_toplevel(path: str | Path) -> Path | None:
     p = Path(path)
     if not p.is_absolute():
         p = p.resolve()
-    while not p.exists() and p != p.parent:
-        p = p.parent
-    if not p.is_dir():
-        p = p.parent
-    gitbin = shutil.which("git")
-    if gitbin is None:
-        return None
-    try:
-        out = subprocess.check_output(
-            [gitbin, "-C", p.as_posix(), "rev-parse", "--show-toplevel"],
-            stderr=subprocess.DEVNULL).decode("utf-8").strip()
-    except (subprocess.CalledProcessError, OSError):
-        return None
-    return Path(out)
+    cachekey = p.as_posix()
+    if cachekey in _session.git_toplevels:
+        return _session.git_toplevels[cachekey]
+
+    # Find the working tree by walking up the filesystem first. This avoids a
+    # git subprocess for every path lookup, which dominates startup time.
+    current = p
+    while not current.exists() and current != current.parent:
+        current = current.parent
+    if not current.is_dir():
+        current = current.parent
+    top: Path | None = None
+    probe = current
+    while True:
+        if (probe / ".git").exists():
+            top = probe
+            break
+        if probe == probe.parent:
+            break
+        probe = probe.parent
+
+    if top is None:
+        # Fall back to git itself (e.g. for unusual git-dir setups).
+        gitbin = shutil.which("git")
+        if gitbin is None:
+            _session.git_toplevels[cachekey] = None
+            return None
+        try:
+            out = subprocess.check_output(
+                [gitbin, "-C", current.as_posix(), "rev-parse", "--show-toplevel"],
+                stderr=subprocess.DEVNULL).decode("utf-8").strip()
+        except (subprocess.CalledProcessError, OSError):
+            _session.git_toplevels[cachekey] = None
+            return None
+        top = Path(out)
+    _session.git_toplevels[cachekey] = top
+    return top
 
 
 def _relative_to_clone(clonepath: Path, path: str | Path) -> str | None:
@@ -1680,6 +1742,27 @@ def _plugin_sparse_patterns(plugin: Plugin) -> list[str]:
     return patterns
 
 
+def _git_sparse_file(repopath: Path) -> Path | None:
+    """
+    Return the path to the sparse-checkout pattern file for a repository.
+    """
+    gitpath = repopath / ".git"
+    if gitpath.is_dir():
+        return gitpath / "info" / "sparse-checkout"
+    gitbin = shutil.which("git")
+    if gitbin is None:
+        return None
+    try:
+        out = subprocess.check_output(
+            [gitbin, "-C", repopath.as_posix(), "rev-parse", "--git-path",
+             "info/sparse-checkout"],
+            stderr=subprocess.DEVNULL).decode("utf-8").strip()
+    except (subprocess.CalledProcessError, OSError):
+        return None
+    path = Path(out)
+    return path if path.is_absolute() else repopath / path
+
+
 def _git_is_sparse(repopath: Path) -> bool:
     gitbin = shutil.which("git")
     if gitbin is None:
@@ -1693,36 +1776,67 @@ def _git_is_sparse(repopath: Path) -> bool:
     return out == "true"
 
 
+def _git_sparse_state(repopath: Path) -> tuple[Path | None, set[str] | None]:
+    """
+    Return (repository root, sparse patterns).
+
+    The patterns are None if the repository is a full clone. The result is
+    cached per session, since asking git for this on every lookup is slow.
+    """
+    top = _git_toplevel(repopath)
+    if top is None:
+        return None, None
+    cachekey = top.as_posix()
+    if cachekey in _session.sparse_checkouts:
+        return top, _session.sparse_checkouts[cachekey]
+
+    sparsefile = _git_sparse_file(top)
+    # `git sparse-checkout disable` leaves the pattern file behind, so the
+    # file alone is not enough to decide whether the checkout is sparse.
+    if sparsefile is None or not sparsefile.is_file() or not _git_is_sparse(top):
+        _session.sparse_checkouts[cachekey] = None
+        return top, None
+    patterns: set[str] = set()
+    try:
+        for line in sparsefile.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line and not line.startswith('#'):
+                patterns.add(line)
+    except OSError:
+        return top, None
+    _session.sparse_checkouts[cachekey] = patterns
+    return top, patterns
+
+
 def _git_sparse_add(repopath: Path, patterns: list[str] | tuple[str, ...] | set[str]) -> None:
     """
     Add patterns to an already sparse checkout.
 
     Full clones are left untouched: converting them is done explicitly with
-    `_git_make_sparse` once all needed paths are known.
+    `_git_make_sparse` once all needed paths are known. Patterns which are
+    already present are skipped, so repeated calls are essentially free.
     """
     patterns = _normalize_sparse_patterns(patterns)
     if not patterns:
         return
-    top = _git_toplevel(repopath)
-    if top is None or not _git_is_sparse(top):
+    top, existing = _git_sparse_state(repopath)
+    if top is None or existing is None:
+        return
+    missing = [pattern for pattern in patterns if pattern not in existing]
+    if not missing:
         return
     gitbin = _get_git_binary()
-    _debug(f"Adding sparse checkout paths to {top}: {', '.join(patterns)}")
-    ret = _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout", "add", *patterns])
+    _debug(f"Adding sparse checkout paths to {top}: {', '.join(missing)}")
+    ret = _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout", "add", *missing])
     if ret != 0:
         # Older git versions do not have `sparse-checkout add`; merge the
         # existing patterns with the new ones and use `set` instead.
-        try:
-            current = subprocess.check_output(
-                [gitbin, "-C", top.as_posix(), "sparse-checkout", "list"],
-                stderr=subprocess.DEVNULL).decode("utf-8").splitlines()
-        except (subprocess.CalledProcessError, OSError):
-            current = []
-        allpatterns = _normalize_sparse_patterns([*current, *patterns])
+        allpatterns = _normalize_sparse_patterns([*existing, *missing])
         ret = _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout",
                              "set", *allpatterns])
     if ret != 0:
         raise RuntimeError(f"Could not update sparse checkout in '{top}' (exit code {ret})")
+    existing.update(missing)
 
 
 def _git_make_sparse(repopath: Path, patterns: list[str] | tuple[str, ...] | set[str]) -> None:
@@ -1735,10 +1849,10 @@ def _git_make_sparse(repopath: Path, patterns: list[str] | tuple[str, ...] | set
     patterns = _normalize_sparse_patterns(patterns)
     if not patterns:
         return
-    top = _git_toplevel(repopath)
+    top, existing = _git_sparse_state(repopath)
     if top is None:
         return
-    if _git_is_sparse(top):
+    if existing is not None:
         _git_sparse_add(top, patterns)
         return
     gitbin = _get_git_binary()
@@ -1751,6 +1865,7 @@ def _git_make_sparse(repopath: Path, patterns: list[str] | tuple[str, ...] | set
         # Do not leave a full clone half-converted to an empty checkout.
         _subproc_call([gitbin, "-C", top.as_posix(), "sparse-checkout", "disable"])
         raise RuntimeError(f"Could not configure sparse checkout in '{top}' (exit code {ret})")
+    _session.sparse_checkouts[top.as_posix()] = set(patterns)
 
 
 def _version_tuple(versionstr: str) -> tuple[int, int, int]:
@@ -2461,8 +2576,39 @@ class MainIndex:
         self.plugins.clear()
         self.pluginsources.clear()
         self._cache.clear()
+        checked_urls: set[str] = set()
         if updateindex:
-            _git_update(self.datarepo)
+            from concurrent.futures import ThreadPoolExecutor
+            # Read the current index before touching it. Its plugin list lets
+            # us check plugin remotes while the index repository itself is
+            # being updated.
+            oldindexstr = None
+            try:
+                oldindexstr = self.indexfile.read_text(encoding="utf-8")
+            except OSError:
+                pass
+            oldplugins: dict = {}
+            if oldindexstr:
+                try:
+                    oldplugins = json.loads(oldindexstr).get('plugins', {})
+                except json.JSONDecodeError:
+                    oldplugins = {}
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                data_update = executor.submit(_git_update, self.datarepo)
+                if updateplugins:
+                    oldrepos: list[Path] = []
+                    for plugindef in oldplugins.values():
+                        if not isinstance(plugindef, dict):
+                            continue
+                        url = plugindef.get('url')
+                        if not url or not isinstance(url, str) or not _is_git_url(url):
+                            continue
+                        checked_urls.add(url)
+                        destination = RISSET_CLONES_PATH / _git_reponame(url)
+                        if destination.exists() and _is_git_repo(destination):
+                            oldrepos.append(destination)
+                    _git_update_many(oldrepos)
+                data_update.result()
 
         with open(self.indexfile, encoding="utf-8") as f:
             indexstr = f.read()
@@ -2493,11 +2639,18 @@ class MainIndex:
             manifest_patterns.setdefault(url, set()).add(_manifest_sparse_pattern(path))
 
         # Check out the manifests first, so that they can be read without
-        # downloading the rest of the repository.
+        # downloading the rest of the repository. Repositories which were not
+        # already checked above are updated here, still in parallel.
+        repos_to_update: list[Path] = []
         for url, patterns in manifest_patterns.items():
-            pluginpath = _git_local_path(url, update=updateplugins,
-                                         sparse_paths=sorted(patterns))
+            destination = RISSET_CLONES_PATH / _git_reponame(url)
+            existed = destination.exists() or url in _session.cloned_repos
+            pluginpath = _git_local_path(url, sparse_paths=sorted(patterns))
             assert pluginpath.exists()
+            if updateplugins and existed and url not in checked_urls:
+                repos_to_update.append(pluginpath)
+        if updateplugins:
+            _git_update_many(repos_to_update)
 
         # The manifest tells us where the documentation and assets are, so the
         # remaining sparse patterns can only be added afterwards.
@@ -3485,6 +3638,7 @@ def _mkdocs_config() -> str:
     """
     Return the default mkdocs configuration shipped with risset
     """
+    import importlib.resources
     resource = importlib.resources.files("risset") / "data" / "mkdocs.yml"
     if not resource.is_file():
         raise IOError(f"mkdocs configuration not found in the risset package: {resource}")
@@ -3590,6 +3744,7 @@ def _syntax_highlighting_css() -> str:
     """
     Return the syntax highlighting stylesheet shipped with risset
     """
+    import importlib.resources
     resource = importlib.resources.files("risset") / "data" / "syntax-highlighting.css"
     if not resource.is_file():
         raise IOError(f"syntax highlighting css not found in the risset package: {resource}")
@@ -4241,6 +4396,7 @@ _COMPLETION_FILENAMES = {
 
 def _completion_source(shell: str) -> str:
     """Return the contents of the completion file for the given shell"""
+    import importlib.resources
     filename = _COMPLETION_FILENAMES[shell]
     resource = importlib.resources.files("risset") / "data" / "completions" / filename
     return resource.read_text(encoding="utf-8")
@@ -4420,6 +4576,7 @@ def cmd_makedocs(idx: MainIndex, args) -> str:
 
 
 def cmd_info(idx: MainIndex, args) -> str:
+    import importlib.metadata
     import time
     lastupdate = int((time.time() - idx.indexfile.stat().st_mtime) / 86400)
 
@@ -4932,10 +5089,10 @@ def main():
     _session.stop_on_errors = args.stop_on_error
 
     if args.version:
-        from importlib.metadata import version
+        from importlib.metadata import PackageNotFoundError, version
         try:
             print(version("risset"))
-        except importlib.metadata.PackageNotFoundError:
+        except PackageNotFoundError:
             print("risset (version unknown, package metadata not found)", file=sys.stderr)
         sys.exit(0)
 
