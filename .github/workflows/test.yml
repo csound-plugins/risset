@@ -283,12 +283,59 @@ jobs:
         run: |
           set -euxo pipefail
           curl -fL "$CSOUND_RELEASE_URL" -o csound-macos-7.0.0.zip
+
+          # Simulate a browser download so Gatekeeper checks the package just
+          # as it would for a normal user.
+          QUARANTINE="0083;5f2f8f9c;Safari;$(uuidgen)"
+          xattr -w com.apple.quarantine "$QUARANTINE" csound-macos-7.0.0.zip
           unzip -q csound-macos-7.0.0.zip
-          sudo installer -pkg CsoundLib64-7.0.0-universal.pkg -target /
+          PKG=CsoundLib64-7.0.0-universal.pkg
+          xattr -w com.apple.quarantine "$QUARANTINE" "$PKG"
+
+          pkgutil --check-signature "$PKG"
+          spctl --assess --type install -vvv "$PKG"
+
+          sudo installer -pkg "$PKG" -target /
           echo "/Applications/Csound" >> "$GITHUB_PATH"
           echo "LIBCSOUNDPATH=/Applications/Csound/CsoundLib64.framework/CsoundLib64" >> "$GITHUB_ENV"
           echo "OPCODE7DIR64=/Applications/Csound/CsoundLib64.framework/Resources/Opcodes64" >> "$GITHUB_ENV"
           /Applications/Csound/csound --version
+
+      - name: verify csound release signature and entitlements
+        shell: bash
+        run: |
+          set -euxo pipefail
+          for target in \
+            /Applications/Csound/csound \
+            /Applications/Csound/CsoundLib64.framework/Versions/Current/CsoundLib64; do
+            sig=$(codesign -dv --verbose=4 "$target" 2>&1)
+            echo "$sig"
+            echo "$sig" | grep -q "Authority=Developer ID Application"
+            echo "$sig" | grep -q "TeamIdentifier=5R3H9PV9ZF"
+            echo "$sig" | grep -q "flags=.*runtime"
+
+            # Make sure the test does not pass because Csound has been given
+            # entitlements that bypass code signing/library validation.
+            entitlements=$(codesign -d --entitlements - "$target" 2>&1)
+            echo "$entitlements"
+            if echo "$entitlements" | grep -q "com.apple.security"; then
+              echo "ERROR: unexpected entitlement in $target"
+              exit 1
+            fi
+
+            # codesign --verify can spuriously fail with "No such process" on
+            # hosted macOS runners (no user session); in that case the
+            # signature metadata checked above is validated via codesign -d.
+            if ! verify_out=$(codesign --verify --strict --verbose=2 "$target" 2>&1); then
+              if echo "$verify_out" | grep -q "No such process"; then
+                echo "note: codesign --verify reported No such process (CI quirk) for $target"
+              else
+                echo "ERROR: codesign --verify failed for $target"
+                echo "$verify_out"
+                exit 1
+              fi
+            fi
+          done
 
       - name: macos - test plugin installed via risset runs with the release csound
         shell: bash
@@ -298,6 +345,42 @@ jobs:
           risset update
           risset list
           risset install else
+
+          PLUGIN="$HOME/Library/csound/7.0/plugins64/libelse.dylib"
+          test -f "$PLUGIN"
+
+          # risset must automatically code-sign the plugin when installing it.
+          sig=$(codesign -dv --verbose=4 "$PLUGIN" 2>&1)
+          echo "$sig"
+          echo "$sig" | grep -q "Signature=adhoc"
+          entitlements=$(codesign -d --entitlements - "$PLUGIN" 2>&1)
+          echo "$entitlements"
+          if echo "$entitlements" | grep -q "com.apple.security"; then
+            echo "ERROR: unexpected entitlement in $PLUGIN"
+            exit 1
+          fi
+          if xattr -p com.apple.quarantine "$PLUGIN" 2>/dev/null; then
+            echo "ERROR: installed plugin is still quarantined"
+            exit 1
+          fi
+          if ! verify_out=$(codesign --verify --strict --verbose=2 "$PLUGIN" 2>&1); then
+            if echo "$verify_out" | grep -q "No such process"; then
+              echo "note: codesign --verify reported No such process (CI quirk) for $PLUGIN"
+            else
+              echo "ERROR: codesign --verify failed for $PLUGIN"
+              echo "$verify_out"
+              exit 1
+            fi
+          fi
+
+          # Also check risset's quarantine removal and re-signing path.
+          xattr -w com.apple.quarantine "0083;5f2f8f9c;Chrome;99;$(uuidgen)" "$PLUGIN"
+          risset dev codesign
+          if xattr -p com.apple.quarantine "$PLUGIN" 2>/dev/null; then
+            echo "ERROR: quarantine attribute was not removed from $PLUGIN"
+            exit 1
+          fi
+          codesign -dv --verbose=4 "$PLUGIN" 2>&1 | grep "Signature=adhoc"
 
           echo "Checking that the plugin installed via risset is usable by csound"
           csound --version
