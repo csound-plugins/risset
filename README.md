@@ -344,7 +344,8 @@ risset makedocs [--onlyinstalled] [--split-index] [--minimal] [--sidebar narrow|
   longer rendered into every page.
 * `--sidebar narrow|hidden|normal`: Style of the navigation sidebar in the
   generated HTML docs. `narrow` (the default) uses a narrower sidebar,
-  `hidden` hides the sidebar and lets the content use the full page width, and
+  `hidden` hides the sidebar (and the previous/next navigation) and lets the
+  content use the full page width, and
   `normal` leaves the theme's default sidebar untouched. All options work with
   both the readthedocs theme and the minimal mkdocs theme.
 * `-o, --outfolder DIRECTORY`: Write documentation to this directory.

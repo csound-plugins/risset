@@ -3664,11 +3664,14 @@ def _sidebar_css(sidebar: str = "narrow") -> str:
         return ""
     if sidebar == "hidden":
         return textwrap.dedent(f"""\
-            /* Added by risset: hide the navigation sidebar and use the full width. */
+            /* Added by risset: hide the navigation sidebar, the prev/next
+               footer navigation and use the full width. */
             .wy-nav-side,
             .wy-nav-top,
             .bs-sidebar,
-            .col-md-3 {{
+            .col-md-3,
+            .rst-versions,
+            .rst-footer-buttons {{
                 display: none !important;
             }}
             .wy-nav-content-wrap {{

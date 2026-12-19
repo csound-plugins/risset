@@ -265,6 +265,48 @@ jobs:
           name: artifact-macos-${{ matrix.python-version }}-${{ strategy.job-index }}        
           path: artifacts/*
 
+  # Test a plugin installed via risset using the official Csound 7.0.0 macOS
+  # release package (not Csound built from source or installed by getcsound).
+  testmacosrelease:
+    name: Test macos with official csound 7.0.0 release
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v3
+
+      - uses: actions/setup-python@v4
+        with:
+          python-version: "3.12"
+
+      - name: install csound 7.0.0 from the official release
+        env:
+          CSOUND_RELEASE_URL: https://github.com/csound/csound/releases/download/7.0.0/csound-macos-7.0.0.zip
+        run: |
+          set -euxo pipefail
+          curl -fL "$CSOUND_RELEASE_URL" -o csound-macos-7.0.0.zip
+          unzip -q csound-macos-7.0.0.zip
+          sudo installer -pkg CsoundLib64-7.0.0-universal.pkg -target /
+          echo "/Applications/Csound" >> "$GITHUB_PATH"
+          echo "LIBCSOUNDPATH=/Applications/Csound/CsoundLib64.framework/CsoundLib64" >> "$GITHUB_ENV"
+          echo "OPCODE7DIR64=/Applications/Csound/CsoundLib64.framework/Resources/Opcodes64" >> "$GITHUB_ENV"
+          /Applications/Csound/csound --version
+
+      - name: macos - test plugin installed via risset runs with the release csound
+        shell: bash
+        run: |
+          set -euxo pipefail
+          pip install .
+          risset update
+          risset list
+          risset install else
+
+          echo "Checking that the plugin installed via risset is usable by csound"
+          csound --version
+          csound -o test/lfnoise-macos-csound-7.0.0-release.flac --format=flac test/lfnoise.csd
+          test -s test/lfnoise-macos-csound-7.0.0-release.flac
+
+          risset show else
+          risset info --full
+
   # This test uses risset as a module (import risset) and installs csound via
   # getcsound, so it requires csound 7. It runs in a clean
   # environment, so no csound is preinstalled.

@@ -286,6 +286,8 @@ def test_sidebar_css() -> int:
                     "hidden style should hide the readthedocs sidebar")
     errors += check(".bs-sidebar" in hidden and ".col-md-3" in hidden,
                     "hidden style should hide the minimal theme's sidebar")
+    errors += check(".rst-versions" in hidden and ".rst-footer-buttons" in hidden,
+                    "hidden style should hide the readthedocs previous/next navigation")
     errors += check("margin-left: 0" in hidden and "width: 100%" in hidden,
                     "hidden style should let the content use the full width")
 
