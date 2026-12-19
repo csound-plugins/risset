@@ -85,7 +85,9 @@ _risset_csound() {
             # as the command name and completes its options.
             words=($words[2,-1])
             (( CURRENT-- ))
-            _arguments '--force[Reinstall csound even if it is already installed]'
+            _arguments \
+                '--force[Reinstall csound even if it is already installed]' \
+                '--nightly[Install the latest nightly Csound build instead of the latest release]'
             ;;
         *)
             _describe -t commands 'csound command' commands

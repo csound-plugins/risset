@@ -377,11 +377,14 @@ risset validate <infile>
 
 ### `csound install`
 
-Install Csound using getcsound's installer. On Windows, run from an
-Administrator session. Use `--force` to reinstall an existing Csound installation.
+Install Csound using getcsound's installer. By default this installs the
+latest official Csound 7 release. Use `--nightly` to install the latest
+nightly build instead (currently affects macOS and Windows; Linux always
+installs a release). On Windows, run from an Administrator session. Use
+`--force` to reinstall an existing Csound installation.
 
 ```text
-risset csound install [--force]
+risset csound install [--force] [--nightly]
 ```
 
 ### `dev`

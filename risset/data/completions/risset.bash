@@ -43,7 +43,7 @@ _risset() {
     local opcodesxml_opts="--outfile"
     local opcodemap_opts="--outfile"
     local completions_opts="--fish --bash --zsh --install"
-    local csound_install_opts="--force"
+    local csound_install_opts="--force --nightly"
     local help_opts="-h --help"
 
     # Options taking a value are handled independently of the subcommand

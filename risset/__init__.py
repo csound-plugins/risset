@@ -4436,8 +4436,10 @@ def cmd_csound_install(args) -> str:
     Install Csound via getcsound's bootstrapping installer
 
     ``getcsound`` runs the official Csound 7 installers bundled with the
-    package. If Csound is already installed the installation is skipped,
-    unless ``--force`` is given.
+    package. By default the latest official release is installed; with
+    ``--nightly`` the latest nightly/develop build is installed instead (on
+    macOS and Windows; ignored on Linux). If Csound is already installed the
+    installation is skipped, unless ``--force`` is given.
 
     On Windows the installer needs Administrator rights (it installs
     machine-wide), so it should be run from an elevated session.
@@ -4459,7 +4461,7 @@ def cmd_csound_install(args) -> str:
 
     _info("Installing csound...")
     try:
-        installation = getcsound.install_csound(quiet=False)
+        installation = getcsound.install_csound(quiet=False, release=not args.nightly)
     except getcsound.GetCsoundError as e:
         return f"Could not install csound: {e}"
 
@@ -5190,6 +5192,8 @@ def main():
     csound_subparsers = csound_cmd.add_subparsers(dest='csound_command')
     csound_install_cmd = csound_subparsers.add_parser("install", help="Install csound")
     flag(csound_install_cmd, "--force", help="Reinstall csound even if it is already installed")
+    flag(csound_install_cmd, "--nightly", help="Install the latest nightly Csound build instead of the latest "
+                                              "release (macOS and Windows; ignored on Linux)")
     csound_install_cmd.set_defaults(func=cmd_csound_install)
 
 

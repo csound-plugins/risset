@@ -132,3 +132,4 @@ complete -f -c risset -n "__fish_seen_subcommand_from completions" -l install -d
 
 complete -f -c risset -n "__fish_seen_subcommand_from csound; and not __fish_seen_subcommand_from install" -a install -d 'Install csound'
 complete -f -c risset -n "__fish_seen_subcommand_from csound; and __fish_seen_subcommand_from install" -l force -d 'Reinstall csound even if it is already installed'
+complete -f -c risset -n "__fish_seen_subcommand_from csound; and __fish_seen_subcommand_from install" -l nightly -d 'Install the latest nightly Csound build instead of the latest release'

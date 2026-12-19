@@ -415,12 +415,15 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install .
 
-      - name: install csound 7
+      - name: install csound 7 release
         shell: bash
         env:
-          # The bundled getcsound installer resolves the latest csound 7 build
-          # via the GitHub API; anonymous requests are rate-limited (HTTP 403)
-          # from shared runner IPs, so authenticate with the workflow token.
+          # The bundled getcsound installer resolves the latest Csound 7
+          # release via the GitHub API; anonymous requests are rate-limited
+          # (HTTP 403) from shared runner IPs, so authenticate with the
+          # workflow token. On macOS and Windows this installs the official
+          # release (--nightly selects the develop build instead); Linux
+          # always installs a release.
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           source .venv/bin/activate 2>/dev/null || source .venv/Scripts/activate
