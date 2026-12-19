@@ -326,7 +326,7 @@ risset man [options] [<opcode> ...]
 Build documentation for plugin opcodes (requires **mkdocs**):
 
 ```text
-risset makedocs [--onlyinstalled] [--split-index] [--minimal] [-o DIRECTORY]
+risset makedocs [--onlyinstalled] [--split-index] [--minimal] [--sidebar narrow|hidden|normal] [-o DIRECTORY]
 ```
 
 * `--onlyinstalled`: Build documentation only for installed plugins.
@@ -336,11 +336,17 @@ risset makedocs [--onlyinstalled] [--split-index] [--minimal] [-o DIRECTORY]
   heading linking to the plugin's own index page, followed by the author, the
   long description and a comma-separated list of its opcodes (at most 20).
   The plugin's own page contains author/email, url, the long description and a
-  table of its opcodes with their abstracts.
+  table of its opcodes with their abstracts. Each opcode page links back to
+  the index of the plugin it is defined in.
 * `--minimal`: Build the HTML docs with a minimal mkdocs configuration
   (default mkdocs theme, only the index page in the navigation). This makes
   the mkdocs build considerably faster, since the full navigation tree is no
   longer rendered into every page.
+* `--sidebar narrow|hidden|normal`: Style of the navigation sidebar in the
+  generated HTML docs. `narrow` (the default) uses a narrower sidebar,
+  `hidden` hides the sidebar and lets the content use the full page width, and
+  `normal` leaves the theme's default sidebar untouched. All options work with
+  both the readthedocs theme and the minimal mkdocs theme.
 * `-o, --outfolder DIRECTORY`: Write documentation to this directory.
 
 Run `risset --debug makedocs` to print per-phase timings (index parsing, doc

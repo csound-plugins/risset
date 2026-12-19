@@ -1,6 +1,11 @@
-site_name: Csound Plugins (risset)
+site_name: Plugins (risset)
 theme:
   name: readthedocs
+  # Pygments (via codehilite) already highlights fenced code blocks at build
+  # time. The theme's highlight.js script would re-highlight them in the
+  # browser and replace the Pygments spans with hljs-* classes, breaking the
+  # styling defined in css/syntax-highlighting.css.
+  highlightjs: false
   include_homepage_in_sidebar: false
   prev_next_buttons_location: none
   titles_only: false
@@ -9,6 +14,7 @@ theme:
 
 extra_css:
   - css/syntax-highlighting.css
+  - css/sidebar.css
 
 markdown_extensions:
   - codehilite:

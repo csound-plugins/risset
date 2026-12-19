@@ -2693,7 +2693,8 @@ class MainIndex:
                             buildhtml=True,
                             onlyinstalled=False,
                             splitindex=False,
-                            minimal=False
+                            minimal=False,
+                            sidebar="narrow"
                             ) -> Path:
         """
         Build the documentation for the plugins indexed
@@ -2707,6 +2708,8 @@ class MainIndex:
                 the general index link to them instead of listing all opcodes
             minimal: if True, build the html documentation with a minimal mkdocs configuration
                 (default mkdocs theme, nav with only the index page) to reduce build time
+            sidebar: sidebar style for the html documentation: "narrow" (default),
+                "hidden", or "normal" (use the theme default)
 
         Returns:
             the path where the documentation was placed
@@ -2721,7 +2724,7 @@ class MainIndex:
         """
         return _generate_documentation(self, dest=dest, buildhtml=buildhtml,
                                        onlyinstalled=onlyinstalled, splitindex=splitindex,
-                                       minimal=minimal)
+                                       minimal=minimal, sidebar=sidebar)
 
     def _parse_plugin(self, pluginname: str) -> Plugin | None:
         pluginsource = self.pluginsources.get(pluginname)
@@ -3633,6 +3636,71 @@ body {
 }
 """
 
+# Width of the readthedocs navigation sidebar. The theme's own stylesheet uses
+# 300px; a narrower sidebar leaves more room for the documentation content.
+_SIDEBAR_WIDTH = "240px"
+
+# Narrower share of the Bootstrap grid used by the built-in mkdocs theme
+# (its default is col-md-3 / col-md-9, i.e. 25% / 75%).
+_MKDOCS_THEME_SIDEBAR_WIDTH = "20%"
+_MKDOCS_THEME_CONTENT_WIDTH = "80%"
+
+
+_SIDEBAR_CHOICES = ("narrow", "hidden", "normal")
+
+
+def _sidebar_css(sidebar: str = "narrow") -> str:
+    """
+    Return CSS overriding the navigation sidebar for the readthedocs theme
+    and the built-in mkdocs theme.
+
+    The sidebar style can be "narrow" (default), "hidden" (hide the sidebar and
+    use the full width of the page), or "normal" (leave the theme default
+    untouched).
+    """
+    if sidebar not in _SIDEBAR_CHOICES:
+        raise ValueError(f"Unknown sidebar style {sidebar!r}, expected one of {_SIDEBAR_CHOICES}")
+    if sidebar == "normal":
+        return ""
+    if sidebar == "hidden":
+        return textwrap.dedent(f"""\
+            /* Added by risset: hide the navigation sidebar and use the full width. */
+            .wy-nav-side,
+            .wy-nav-top,
+            .bs-sidebar,
+            .col-md-3 {{
+                display: none !important;
+            }}
+            .wy-nav-content-wrap {{
+                margin-left: 0 !important;
+            }}
+            .col-md-9 {{
+                flex: 0 0 auto;
+                width: 100% !important;
+            }}
+            """)
+    return textwrap.dedent(f"""\
+        /* Added by risset: use a narrower navigation sidebar. */
+        @media screen and (min-width: 769px) {{
+            .wy-nav-side {{
+                width: {_SIDEBAR_WIDTH};
+            }}
+            .wy-nav-content-wrap {{
+                margin-left: {_SIDEBAR_WIDTH};
+            }}
+        }}
+        @media (min-width: 768px) {{
+            .col-md-3 {{
+                flex: 0 0 auto;
+                width: {_MKDOCS_THEME_SIDEBAR_WIDTH};
+            }}
+            .col-md-9 {{
+                flex: 0 0 auto;
+                width: {_MKDOCS_THEME_CONTENT_WIDTH};
+            }}
+        }}
+        """)
+
 
 def _mkdocs_config() -> str:
     """
@@ -3656,12 +3724,14 @@ def _minimal_mkdocs_config() -> str:
     set by syntax-highlighting.css, which is not suited to this theme.
     """
     return textwrap.dedent("""\
-        site_name: Csound Plugins (risset)
+        site_name: Plugins (risset)
         theme:
           name: mkdocs
+          highlightjs: false
         extra_css:
           - css/syntax-highlighting.css
           - css/minimal.css
+          - css/sidebar.css
         markdown_extensions:
           - codehilite:
               guess_lang: false
@@ -3679,7 +3749,8 @@ def _generate_documentation(index: MainIndex,
                             onlyinstalled=False,
                             opcodesxml: Path | None = None,
                             splitindex=False,
-                            minimal=False
+                            minimal=False,
+                            sidebar="narrow"
                             ) -> Path:
     """
     Generate documentation for the plugins
@@ -3695,6 +3766,8 @@ def _generate_documentation(index: MainIndex,
             the general index link to them instead of listing all opcodes
         minimal: if True, build the html documentation with a minimal mkdocs configuration
             (default mkdocs theme, nav with only the index page) to reduce build time
+        sidebar: sidebar style for the html documentation: "narrow" (default),
+            "hidden", or "normal" (use the theme default)
 
     Raises RuntimeExce
     """
@@ -3704,6 +3777,7 @@ def _generate_documentation(index: MainIndex,
     _compile_docs(index=index, dest=dest / "docs", makeindex=True,
                   onlyinstalled=onlyinstalled, splitindex=splitindex)
     _debug(f"Documentation compiled in {time.perf_counter() - t:.2f}s")
+    (dest / "docs" / "css" / "sidebar.css").write_text(_sidebar_css(sidebar), encoding="utf-8")
 
     if opcodesxml:
         t = time.perf_counter()
@@ -3751,6 +3825,29 @@ def _syntax_highlighting_css() -> str:
     return resource.read_text(encoding="utf-8")
 
 
+def _docs_add_plugin_link(text: str, pluginname: str) -> str:
+    """
+    Insert a link back to the plugin index below the title of a manpage.
+
+    The inserted line is `Defined in [<pluginname>](../index-<pluginname>.md)`,
+    placed after the first level-1 heading and before the rest of the content
+    (in particular before the "Abstract" section).
+    """
+    link = f"Defined in [{pluginname}](../index-{pluginname}.md)"
+    lines = text.splitlines()
+    title_index = next((i for i, line in enumerate(lines) if line.startswith("# ")), None)
+    if title_index is None:
+        return link + ("\n\n" + text if text else "\n")
+    before = lines[:title_index + 1]
+    after = lines[title_index + 1:]
+    while after and not after[0].strip():
+        after.pop(0)
+    body = before + ["", link]
+    if after:
+        body.extend(["", *after])
+    return "\n".join(body) + ("\n" if text.endswith("\n") else "")
+
+
 def _compile_docs(index: MainIndex, dest: Path, makeindex=True,
                   onlyinstalled=False, splitindex=False) -> None:
     """
@@ -3791,7 +3888,12 @@ def _compile_docs(index: MainIndex, dest: Path, makeindex=True,
         _debug(f"Copying docs to {opcodes_folder}")
         for doc in docs:
             _debug(" copying", str(doc))
-            shutil.copy(doc.as_posix(), opcodes_folder.as_posix())
+            if splitindex and doc.stem in plugin.opcodes:
+                text = doc.read_text(encoding="utf-8")
+                text = _docs_add_plugin_link(text, plugin.name)
+                (opcodes_folder / doc.name).write_text(text, encoding="utf-8")
+            else:
+                shutil.copy(doc.as_posix(), opcodes_folder.as_posix())
 
         # copy assets
         source_assets_folder = doc_folder / "assets"
@@ -4556,6 +4658,8 @@ def cmd_makedocs(idx: MainIndex, args) -> str:
             link to it
         --minimal: if True, use a minimal mkdocs configuration (default mkdocs theme, minimal
             navigation) to reduce build time
+        --sidebar: sidebar style for the html documentation: "narrow" (default),
+            "hidden", or "normal" (use the theme default)
         --outfolder: if given the documentation is placed in this folder. Otherwise, it is
             placed in RISSET_GENERATED_DOCS
     """
@@ -4565,7 +4669,7 @@ def cmd_makedocs(idx: MainIndex, args) -> str:
     try:
         _generate_documentation(idx, dest=Path(outfolder), buildhtml=True, onlyinstalled=args.onlyinstalled,
                                 opcodesxml=RISSET_OPCODESXML, splitindex=args.split_index,
-                                minimal=args.minimal)
+                                minimal=args.minimal, sidebar=args.sidebar)
     except Exception as e:
         return str(e)
     _debug(f"makedocs total took {time.perf_counter() - t:.2f}s")
@@ -4966,6 +5070,9 @@ def main():
     makedocs_cmd.add_argument("--minimal", action="store_true",
                               help="Build the html docs with a minimal mkdocs configuration (default mkdocs "
                                    "theme and only the index in the navigation) to reduce build time")
+    makedocs_cmd.add_argument("--sidebar", choices=_SIDEBAR_CHOICES, default="narrow",
+                              help="Sidebar style for the html documentation: 'narrow' (default), "
+                                   "'hidden' to hide it, or 'normal' to use the theme default")
     makedocs_cmd.add_argument("-o", "--outfolder", help="Destination folder to place the documentation",
                               default='')
     makedocs_cmd.set_defaults(func=cmd_makedocs)

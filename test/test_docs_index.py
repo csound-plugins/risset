@@ -205,13 +205,37 @@ def test_combined_index() -> int:
     return errors
 
 
+def test_opcode_plugin_links() -> int:
+    errors = 0
+    link = "Defined in [demo](../index-demo.md)"
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        plugin = _make_plugin(root)
+        index = SimpleNamespace(plugins={plugin.name: plugin})
+
+        combined = root / "combined"
+        risset._compile_docs(index, combined, makeindex=False, splitindex=False)
+        text = (combined / "opcodes" / "foo.md").read_text(encoding="utf-8")
+        errors += check(link not in text,
+                        "opcode pages should not link to a plugin index without splitindex")
+
+        split = root / "split"
+        risset._compile_docs(index, split, makeindex=False, splitindex=True)
+        text = (split / "opcodes" / "foo.md").read_text(encoding="utf-8")
+        errors += check(link in text,
+                        "opcode pages should link back to their plugin index with splitindex")
+        errors += check(text.index("# foo") < text.index(link) < text.index("## Abstract"),
+                        "the plugin link should be below the title and before Abstract")
+    return errors
+
+
 def test_minimal_mkdocs_config() -> int:
     errors = 0
     config = risset._minimal_mkdocs_config()
     errors += check("site_name: Csound Plugins (risset)" in config,
                     "minimal config should use the risset site name")
-    errors += check("theme:\n  name: mkdocs" in config,
-                    "minimal config should use the default mkdocs theme")
+    errors += check("theme:\n  name: mkdocs\n  highlightjs: false" in config,
+                    "minimal config should disable highlight.js since codehilite highlights with Pygments")
     errors += check("nav:\n  - Home: index.md" in config,
                     "minimal config should only have the index in the navigation")
     errors += check("use_directory_urls: false" in config,
@@ -220,6 +244,8 @@ def test_minimal_mkdocs_config() -> int:
                     "minimal config should keep the markdown extensions")
     errors += check("css/minimal.css" in config,
                     "minimal config should load the background override stylesheet")
+    errors += check("css/sidebar.css" in config,
+                    "minimal config should load the sidebar stylesheet")
     errors += check("background: #ffffff" in risset._MINIMAL_MKDOCS_CSS,
                     "the override stylesheet should restore a light body background")
     return errors
@@ -232,8 +258,53 @@ def test_packaged_mkdocs_config() -> int:
                     "the packaged config should use the risset site name")
     errors += check("name: readthedocs" in config,
                     "the packaged config should use the readthedocs theme")
+    errors += check("highlightjs: false" in config,
+                    "the packaged config should disable highlight.js since codehilite highlights with Pygments")
     errors += check("css/syntax-highlighting.css" in config,
                     "the packaged config should load the syntax highlighting css")
+    errors += check("css/sidebar.css" in config,
+                    "the packaged config should load the sidebar stylesheet")
+    return errors
+
+
+def test_sidebar_css() -> int:
+    errors = 0
+    narrow = risset._sidebar_css("narrow")
+    errors += check(narrow == risset._sidebar_css(),
+                    "narrow should be the default sidebar style")
+    errors += check(".wy-nav-side" in narrow and "width: 240px" in narrow,
+                    "narrow style should narrow the readthedocs sidebar")
+    errors += check(".wy-nav-content-wrap" in narrow and "margin-left: 240px" in narrow,
+                    "narrow style should align the readthedocs content with the narrow sidebar")
+    errors += check(".col-md-3" in narrow and "width: 20%" in narrow,
+                    "narrow style should narrow the minimal theme's sidebar column")
+    errors += check(".col-md-9" in narrow and "width: 80%" in narrow,
+                    "narrow style should widen the minimal theme's content column")
+
+    hidden = risset._sidebar_css("hidden")
+    errors += check(".wy-nav-side" in hidden and "display: none" in hidden,
+                    "hidden style should hide the readthedocs sidebar")
+    errors += check(".bs-sidebar" in hidden and ".col-md-3" in hidden,
+                    "hidden style should hide the minimal theme's sidebar")
+    errors += check("margin-left: 0" in hidden and "width: 100%" in hidden,
+                    "hidden style should let the content use the full width")
+
+    errors += check(risset._sidebar_css("normal") == "",
+                    "normal style should not override the theme's sidebar")
+    try:
+        risset._sidebar_css("unknown")
+    except ValueError:
+        pass
+    else:
+        errors += check(False, "an unknown sidebar style should raise ValueError")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dest = Path(tmp) / "man"
+        index = SimpleNamespace(plugins={})
+        risset._generate_documentation(index, dest=dest, buildhtml=False, sidebar="hidden")
+        generated = (dest / "docs" / "css" / "sidebar.css").read_text(encoding="utf-8")
+        errors += check(generated == hidden,
+                        "the generated docs should use the requested sidebar style")
     return errors
 
 
@@ -266,9 +337,10 @@ def test_packaged_syntax_css() -> int:
 def main() -> int:
     errors = (test_split_index() + test_split_index_multiple_plugins()
               + test_split_index_truncates_opcodes() + test_plugin_opcodes_table()
-              + test_combined_index() + test_minimal_mkdocs_config()
-              + test_packaged_mkdocs_config() + test_docs_css_overrides()
-              + test_packaged_syntax_css())
+              + test_combined_index() + test_opcode_plugin_links()
+              + test_minimal_mkdocs_config()
+              + test_packaged_mkdocs_config() + test_sidebar_css()
+              + test_docs_css_overrides() + test_packaged_syntax_css())
     if errors:
         print(f"{errors} test(s) failed", file=sys.stderr)
         return 1
