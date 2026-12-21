@@ -20,6 +20,19 @@ via [uv]( https://astral.sh/uv).
 ## MacOS / linux
 
 ```bash
+curl -fsSL https://csound-plugins.github.io/getrisset.sh | bash
+```
+
+This installs [uv](https://astral.sh/uv) if needed and then installs risset
+with `uv tool install risset`. To update risset itself:
+
+```bash
+uv tool upgrade risset
+```
+
+Alternatively, install uv and risset manually:
+
+```bash
 
 # Install uv itself
 curl -LsSf https://astral.sh/uv/install.sh | sh

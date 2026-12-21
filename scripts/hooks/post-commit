@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_DIR="$(git rev-parse --show-toplevel)"
+
+# Only sync when the installer script changed in the commit.
+if ! git diff-tree --no-commit-id --name-only -r HEAD \
+    | grep -qE '^getrisset\.sh$'; then
+    echo "post-commit: getrisset.sh unchanged, skipping sync" >&2
+    exit 0
+fi
+
+echo "post-commit: getrisset.sh changed, running sync" >&2
+exec "$REPO_DIR/scripts/sync.sh"
