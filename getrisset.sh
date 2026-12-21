@@ -8,7 +8,8 @@ set -euo pipefail
 #   curl -fsSL https://csound-plugins.github.io/getrisset.sh | bash
 #
 # Installs uv if it is not already available, then installs risset with
-# `uv tool install risset`. Pass --verbose for diagnostic output.
+# `uv tool install risset`. Pass --verbose for diagnostic output or --quiet
+# to suppress all output unless an error occurs.
 # ═══════════════════════════════════════════════════════════════════
 
 RED='\033[0;31m'
@@ -17,31 +18,40 @@ YELLOW='\033[1;33m'
 BLUE='\033[0;34m'
 NC='\033[0m'
 
-info()  { printf "${BLUE}ℹ %s${NC}\n" "$*"; }
-ok()    { printf "${GREEN}✔ %s${NC}\n" "$*"; }
-warn()  { printf "${YELLOW}⚠ %s${NC}\n" "$*"; }
+info()  { ((QUIET)) || printf "${BLUE}ℹ %s${NC}\n" "$*"; }
+ok()    { ((QUIET)) || printf "${GREEN}✔ %s${NC}\n" "$*"; }
+warn()  { ((QUIET)) || printf "${YELLOW}⚠ %s${NC}\n" "$*"; }
 error() { printf "${RED}✖ %s${NC}\n" "$*" >&2; }
-
-VERBOSE=0
-while (($#)); do
-    case "$1" in
-        --verbose|-v)
-            VERBOSE=1
-            ;;
-        *)
-            error "Unknown option: $1"
-            printf 'Usage: %s [--verbose]\n' "$0" >&2
-            exit 1
-            ;;
-    esac
-    shift
-done
 
 verbose() {
     if ((VERBOSE)); then
         printf '[verbose] %s\n' "$*"
     fi
 }
+
+VERBOSE=0
+QUIET=0
+while (($#)); do
+    case "$1" in
+        --verbose|-v)
+            VERBOSE=1
+            ;;
+        --quiet)
+            QUIET=1
+            ;;
+        *)
+            error "Unknown option: $1"
+            printf 'Usage: %s [--verbose] [--quiet]\n' "$0" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+if ((VERBOSE)) && ((QUIET)); then
+    error "Options --verbose and --quiet are mutually exclusive."
+    exit 1
+fi
 
 require_command() {
     if ! command -v "$1" >/dev/null 2>&1; then
@@ -117,7 +127,12 @@ if [ -z "$UV" ]; then
     require_command sh
     info "uv not found. Installing uv..."
     verbose "Downloading installer from https://astral.sh/uv/install.sh"
-    if ((VERBOSE)); then
+    if ((QUIET)); then
+        if ! { curl -LsSf https://astral.sh/uv/install.sh | sh -s -- --quiet; } >/dev/null 2>&1; then
+            error "Failed to install uv."
+            exit 1
+        fi
+    elif ((VERBOSE)); then
         curl -LsSf https://astral.sh/uv/install.sh | sh -s -- --verbose
     else
         curl -LsSf https://astral.sh/uv/install.sh | sh
@@ -138,7 +153,12 @@ verbose "uv version: $("$UV" --version 2>/dev/null || echo unknown)"
 # ─── Install risset ────────────────────────────────────────────────
 info "Installing risset..."
 verbose "Running: $UV tool install risset"
-if ! "$UV" tool install risset; then
+if ((QUIET)); then
+    if ! "$UV" tool install risset >/dev/null 2>&1; then
+        error "Failed to install risset."
+        exit 1
+    fi
+elif ! "$UV" tool install risset; then
     error "Failed to install risset."
     exit 1
 fi
@@ -156,7 +176,9 @@ if [ -x "$RISSET_BIN" ] && ! command -v risset >/dev/null 2>&1; then
     info "Open a new terminal, or add $TOOL_BIN_DIR to PATH, to run risset."
 fi
 
-ok "risset installed."
-printf '\n'
-printf 'To update risset later, run:\n\n'
-printf '    uv tool upgrade risset\n\n'
+if ((QUIET == 0)); then
+    ok "risset installed."
+    printf '\n'
+    printf 'To update risset later, run:\n\n'
+    printf '    uv tool upgrade risset\n\n'
+fi

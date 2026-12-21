@@ -47,6 +47,19 @@ uv tool upgrade risset
 ## Windows
 
 ```powershell
+irm https://csound-plugins.github.io/getrisset.ps1 | iex
+```
+
+This installs uv if needed and then installs risset with `uv tool install risset`.
+To update risset itself:
+
+```powershell
+uv tool upgrade risset
+```
+
+Alternatively, install uv and risset manually:
+
+```powershell
 
 powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | iex"
 
